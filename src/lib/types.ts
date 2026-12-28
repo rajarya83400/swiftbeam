@@ -1,4 +1,4 @@
-export type StorageMode = "upstash-redis" | "memory";
+export type StorageMode = "upstash-redis" | "serverless-wss" | "memory";
 
 export type RoomStatus =
   | "waiting"

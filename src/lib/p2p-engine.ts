@@ -6,6 +6,12 @@ import {
   type ReceivedFileStorage,
   type StagedFile,
 } from "./file-utils";
+import {
+  generateClientPeerId,
+  generateClientRoomCode,
+  ServerlessSignalChannel,
+  type ServerlessSignalPayload,
+} from "./serverless-signal";
 import type {
   ConnectionPathType,
   ConnectionStats,
@@ -25,6 +31,7 @@ const MAX_CHUNK_SIZE = 192 * 1024; // 192 KB max when negotiated
 const BUFFER_LOW_THRESHOLD = 512 * 1024; // 512 KB
 const BUFFER_HIGH_WATER = 3 * 1024 * 1024; // 3 MB per channel (12 MB total pipeline)
 const POLL_INTERVAL_MS = 350;
+const ROOM_TTL_MS = 300_000; // 5 minutes
 
 export type EnginePhase =
   | "idle"
@@ -51,7 +58,10 @@ export interface EngineCallbacks {
   onStatsChange: (stats: ConnectionStats) => void;
   onTextMessage: (msg: TextSnippetMessage) => void;
   onError: (message: string) => void;
-  onToast: (message: string, tone?: "info" | "success" | "warning" | "error") => void;
+  onToast: (
+    message: string,
+    tone?: "info" | "success" | "warning" | "error"
+  ) => void;
 }
 
 interface IncomingFileTracker {
@@ -84,8 +94,29 @@ export class SwiftBeamEngine {
   private role: "host" | "peer" | null = null;
   private code: string | null = null;
   private token: string | null = null;
+  private hostDeviceInfo: PeerDeviceInfo | null = null;
   private autoAccept = false;
+
+  // Transport mode: "rest" (Upstash Redis or local dev) vs "serverless-wss" (zero-config Vercel)
+  private transport: "rest" | "serverless-wss" = "rest";
+  private infraStorageMode: StorageMode = "memory";
+  private isVercelEnv = false;
+  private infraLoaded = false;
+
+  // Serverless WSS signaling state
+  private serverlessChannel: ServerlessSignalChannel | null = null;
+  private myClientId = "";
+  private remoteClientId = "";
+  private hostExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private peerJoinRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private peerJoinTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private peerAckedByHost = false;
+
+  // REST polling state
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private consecutive404s = 0;
+
+  // Common WebRTC state
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private iceFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingLocalIce: SerializedIceCandidate[] = [];
@@ -105,6 +136,7 @@ export class SwiftBeamEngine {
   private isPaused = false;
   private pauseResolvers: Array<() => void> = [];
   private disposed = false;
+  private initialSdpSent = false;
   private answerPosted = false;
   private answerApplied = false;
   private approvalRequested = false;
@@ -116,7 +148,9 @@ export class SwiftBeamEngine {
     this.callbacks = callbacks;
   }
 
-  public setDirectDirectoryHandle(handle: FileSystemDirectoryHandle | null): void {
+  public setDirectDirectoryHandle(
+    handle: FileSystemDirectoryHandle | null
+  ): void {
     this.directDirHandle = handle;
   }
 
@@ -134,8 +168,34 @@ export class SwiftBeamEngine {
     storageMode: StorageMode;
     isVercel: boolean;
   }> {
-    const res = await fetch("/api/ice", { cache: "no-store" });
-    if (!res.ok) {
+    try {
+      const res = await fetch("/api/ice", { cache: "no-store" });
+      if (!res.ok) throw new Error("ICE endpoint unavailable");
+      const data = (await res.json()) as {
+        iceServers: RTCIceServer[];
+        turnConfigured: boolean;
+        storageMode: StorageMode;
+        isVercel: boolean;
+      };
+      this.cachedIceServers = data.iceServers;
+      this.isVercelEnv = Boolean(data.isVercel);
+      this.infraLoaded = true;
+
+      // On Vercel without Upstash Redis, automatically switch to encrypted serverless WSS signaling
+      if (this.isVercelEnv && data.storageMode !== "upstash-redis") {
+        this.infraStorageMode = "serverless-wss";
+        this.transport = "serverless-wss";
+      } else {
+        this.infraStorageMode = data.storageMode;
+        this.transport = "rest";
+      }
+
+      return {
+        ...data,
+        storageMode: this.infraStorageMode,
+      };
+    } catch {
+      this.infraLoaded = true;
       return {
         iceServers: [
           { urls: "stun:stun.l.google.com:19302" },
@@ -146,14 +206,12 @@ export class SwiftBeamEngine {
         isVercel: false,
       };
     }
-    const data = (await res.json()) as {
-      iceServers: RTCIceServer[];
-      turnConfigured: boolean;
-      storageMode: StorageMode;
-      isVercel: boolean;
-    };
-    this.cachedIceServers = data.iceServers;
-    return data;
+  }
+
+  private async ensureInfraLoaded(): Promise<void> {
+    if (!this.infraLoaded) {
+      await this.fetchIceConfig();
+    }
   }
 
   private async getIceServers(): Promise<RTCIceServer[]> {
@@ -162,7 +220,9 @@ export class SwiftBeamEngine {
     return cfg.iceServers;
   }
 
-  private async parseJsonSafe(res: Response): Promise<Record<string, unknown>> {
+  private async parseJsonSafe(
+    res: Response
+  ): Promise<Record<string, unknown>> {
     const text = await res.text();
     if (!text) return {};
     try {
@@ -174,14 +234,48 @@ export class SwiftBeamEngine {
     }
   }
 
+  /**
+   * Waits briefly for ICE candidates to gather into the SDP offer/answer so most
+   * peers connect in 1 round trip with minimal signaling traffic.
+   */
+  private waitForIceGathering(
+    pc: RTCPeerConnection,
+    timeoutMs = 1100
+  ): Promise<void> {
+    if (pc.iceGatheringState === "complete") return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        pc.removeEventListener("icegatheringstatechange", onState);
+        resolve();
+      };
+      const onState = () => {
+        if (pc.iceGatheringState === "complete") finish();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      pc.addEventListener("icegatheringstatechange", onState);
+    });
+  }
+
   public async startHostSession(
     device: PeerDeviceInfo,
     options: { autoAccept: boolean }
   ): Promise<void> {
     this.resetInternal(false);
     this.role = "host";
+    this.hostDeviceInfo = device;
     this.autoAccept = options.autoAccept;
     this.callbacks.onPhaseChange("creating_room");
+
+    await this.ensureInfraLoaded();
+
+    if (this.transport === "serverless-wss") {
+      await this.startHostServerlessWss();
+      return;
+    }
 
     try {
       const res = await fetch("/api/signal", {
@@ -212,17 +306,76 @@ export class SwiftBeamEngine {
       this.callbacks.onPhaseChange("waiting_for_peer");
       this.startSignalingPoll();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to start session";
+      const msg =
+        err instanceof Error ? err.message : "Failed to start session";
       this.callbacks.onPhaseChange("error", msg);
       this.callbacks.onError(msg);
     }
   }
 
-  public async joinSession(code: string, device: PeerDeviceInfo): Promise<void> {
+  private async startHostServerlessWss(): Promise<void> {
+    try {
+      const code = generateClientRoomCode();
+      const clientId = generateClientPeerId("h");
+      this.code = code;
+      this.myClientId = clientId;
+      const expiresAt = Date.now() + ROOM_TTL_MS;
+
+      const channel = new ServerlessSignalChannel({
+        code,
+        clientId,
+        onMessage: (msg) => void this.handleServerlessMessage(msg),
+        onError: (err) => {
+          if (!this.peerConnectedOnce && !this.disposed) {
+            this.callbacks.onPhaseChange("error", err);
+            this.callbacks.onError(err);
+          }
+        },
+      });
+      this.serverlessChannel = channel;
+      await channel.connect();
+
+      this.hostExpiryTimer = setTimeout(() => {
+        if (!this.peerConnectedOnce && !this.disposed && !this.answerApplied) {
+          this.serverlessChannel?.close();
+          this.callbacks.onPhaseChange("error", "Session expired");
+          this.callbacks.onError(
+            "4-digit security key expired after 5 minutes. Generate a new key."
+          );
+        }
+      }, ROOM_TTL_MS);
+
+      this.callbacks.onRoomCreated({
+        code,
+        expiresAt,
+        storageMode: "serverless-wss",
+      });
+      this.callbacks.onPhaseChange("waiting_for_peer");
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Failed to open encrypted signaling channel";
+      this.callbacks.onPhaseChange("error", msg);
+      this.callbacks.onError(msg);
+    }
+  }
+
+  public async joinSession(
+    code: string,
+    device: PeerDeviceInfo
+  ): Promise<void> {
     this.resetInternal(false);
     this.role = "peer";
     this.code = code;
     this.callbacks.onPhaseChange("joining_room");
+
+    await this.ensureInfraLoaded();
+
+    if (this.transport === "serverless-wss") {
+      await this.joinSessionServerlessWss(code, device);
+      return;
+    }
 
     try {
       const res = await fetch("/api/signal", {
@@ -256,8 +409,233 @@ export class SwiftBeamEngine {
     }
   }
 
+  private async joinSessionServerlessWss(
+    code: string,
+    device: PeerDeviceInfo
+  ): Promise<void> {
+    try {
+      const clientId = generateClientPeerId("p");
+      this.myClientId = clientId;
+      this.peerAckedByHost = false;
+
+      const channel = new ServerlessSignalChannel({
+        code,
+        clientId,
+        onMessage: (msg) => void this.handleServerlessMessage(msg),
+        onError: (err) => {
+          if (!this.peerConnectedOnce && !this.disposed) {
+            this.callbacks.onPhaseChange("error", err);
+            this.callbacks.onError(err);
+          }
+        },
+      });
+      this.serverlessChannel = channel;
+      await channel.connect();
+
+      const sendJoin = () => {
+        if (this.peerAckedByHost || this.disposed) return;
+        channel
+          .send({
+            kind: "join",
+            from: clientId,
+            device,
+          })
+          .catch(() => {});
+      };
+
+      sendJoin();
+      this.peerJoinRetryTimer = setTimeout(sendJoin, 2200);
+      this.peerJoinTimeoutTimer = setTimeout(() => {
+        if (!this.peerAckedByHost && !this.peerConnectedOnce && !this.disposed) {
+          this.serverlessChannel?.close();
+          const msg = `No active sender found for key ${code}. Make sure the sender's tab is open or ask for a fresh 4-digit key.`;
+          this.callbacks.onPhaseChange("error", msg);
+          this.callbacks.onError(msg);
+        }
+      }, 9000);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to join with security key";
+      this.callbacks.onPhaseChange("error", msg);
+      this.callbacks.onError(msg);
+    }
+  }
+
+  private async handleServerlessMessage(
+    msg: ServerlessSignalPayload
+  ): Promise<void> {
+    if (this.disposed) return;
+
+    if (this.role === "host") {
+      if (msg.kind === "join") {
+        // Ignore duplicate join retry from the same pending peer
+        if (this.approvalRequested && this.remoteClientId === msg.from) {
+          if (this.hostDeviceInfo) {
+            this.serverlessChannel
+              ?.send({
+                kind: "host-ack",
+                from: this.myClientId,
+                to: msg.from,
+                hostDevice: this.hostDeviceInfo,
+                autoAccept: this.autoAccept,
+              })
+              .catch(() => {});
+          }
+          return;
+        }
+
+        // Room already occupied by a different peer
+        if (this.approvalRequested || this.peerConnectedOnce) {
+          this.serverlessChannel
+            ?.send({
+              kind: "busy",
+              from: this.myClientId,
+              to: msg.from,
+            })
+            .catch(() => {});
+          return;
+        }
+
+        this.approvalRequested = true;
+        this.remoteClientId = msg.from;
+        this.callbacks.onPeerInfo(msg.device);
+
+        // Immediately confirm to receiver that the 4-digit key is active
+        if (this.hostDeviceInfo) {
+          await this.serverlessChannel
+            ?.send({
+              kind: "host-ack",
+              from: this.myClientId,
+              to: msg.from,
+              hostDevice: this.hostDeviceInfo,
+              autoAccept: this.autoAccept,
+            })
+            .catch(() => {});
+        }
+
+        if (this.autoAccept) {
+          await this.approvePeer();
+        } else {
+          this.callbacks.onPhaseChange("approval_needed");
+          this.callbacks.onPeerJoinRequest(msg.device);
+        }
+        return;
+      }
+
+      if (msg.kind === "answer" && msg.from === this.remoteClientId) {
+        if (this.pc && !this.answerApplied) {
+          this.answerApplied = true;
+          await this.pc.setRemoteDescription(
+            new RTCSessionDescription(msg.answer)
+          );
+          this.remoteDescSet = true;
+          await this.drainQueuedRemoteIce();
+        }
+        return;
+      }
+
+      if (msg.kind === "ice" && msg.from === this.remoteClientId) {
+        for (const cand of msg.candidates) {
+          if (this.pc && this.remoteDescSet) {
+            await this.pc
+              .addIceCandidate(new RTCIceCandidate(cand))
+              .catch(() => {});
+          } else {
+            this.queuedRemoteIce.push(cand);
+          }
+        }
+      }
+      return;
+    }
+
+    // Peer role
+    if (msg.kind === "host-ack") {
+      this.peerAckedByHost = true;
+      this.remoteClientId = msg.from;
+      this.clearPeerJoinTimers();
+      this.callbacks.onPeerInfo(msg.hostDevice);
+      if (!this.answerPosted) {
+        this.callbacks.onPhaseChange("awaiting_approval");
+      }
+      return;
+    }
+
+    if (msg.kind === "busy") {
+      this.clearPeerJoinTimers();
+      this.serverlessChannel?.close();
+      const err = "This 4-digit key is already paired with another device.";
+      this.callbacks.onPhaseChange("error", err);
+      this.callbacks.onError(err);
+      return;
+    }
+
+    if (msg.kind === "reject") {
+      this.clearPeerJoinTimers();
+      this.serverlessChannel?.close();
+      const err = "The sender declined the connection request.";
+      this.callbacks.onPhaseChange("error", err);
+      this.callbacks.onError(err);
+      return;
+    }
+
+    if (msg.kind === "offer" && !this.answerPosted) {
+      this.peerAckedByHost = true;
+      this.remoteClientId = msg.from;
+      this.clearPeerJoinTimers();
+      this.answerPosted = true;
+      this.callbacks.onPhaseChange("negotiating");
+
+      await this.createPeerConnection();
+      const pc = this.pc!;
+      await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
+      this.remoteDescSet = true;
+      await this.drainQueuedRemoteIce();
+
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await this.waitForIceGathering(pc, 1100);
+
+      const finalAnswer = pc.localDescription || answer;
+      await this.serverlessChannel?.send({
+        kind: "answer",
+        from: this.myClientId,
+        to: this.remoteClientId,
+        answer: {
+          type: "answer",
+          sdp: finalAnswer.sdp || "",
+        },
+      });
+      this.initialSdpSent = true;
+      return;
+    }
+
+    if (msg.kind === "ice") {
+      for (const cand of msg.candidates) {
+        if (this.pc && this.remoteDescSet) {
+          await this.pc
+            .addIceCandidate(new RTCIceCandidate(cand))
+            .catch(() => {});
+        } else {
+          this.queuedRemoteIce.push(cand);
+        }
+      }
+    }
+  }
+
+  private clearPeerJoinTimers(): void {
+    if (this.peerJoinRetryTimer) {
+      clearTimeout(this.peerJoinRetryTimer);
+      this.peerJoinRetryTimer = null;
+    }
+    if (this.peerJoinTimeoutTimer) {
+      clearTimeout(this.peerJoinTimeoutTimer);
+      this.peerJoinTimeoutTimer = null;
+    }
+  }
+
   public async approvePeer(): Promise<void> {
-    if (this.role !== "host" || !this.code || !this.token) return;
+    if (this.role !== "host" || !this.code) return;
+    if (this.transport === "rest" && !this.token) return;
     this.callbacks.onPhaseChange("negotiating");
 
     try {
@@ -276,6 +654,22 @@ export class SwiftBeamEngine {
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
+      await this.waitForIceGathering(pc, 1100);
+      const finalOffer = pc.localDescription || offer;
+
+      if (this.transport === "serverless-wss") {
+        await this.serverlessChannel?.send({
+          kind: "offer",
+          from: this.myClientId,
+          to: this.remoteClientId,
+          offer: {
+            type: "offer",
+            sdp: finalOffer.sdp || "",
+          },
+        });
+        this.initialSdpSent = true;
+        return;
+      }
 
       const res = await fetch("/api/signal", {
         method: "POST",
@@ -285,8 +679,8 @@ export class SwiftBeamEngine {
           code: this.code,
           token: this.token,
           offer: {
-            type: offer.type,
-            sdp: offer.sdp,
+            type: "offer",
+            sdp: finalOffer.sdp || "",
           },
         }),
       });
@@ -298,17 +692,37 @@ export class SwiftBeamEngine {
             : "Failed to send WebRTC offer"
         );
       }
+      this.initialSdpSent = true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to approve peer";
+      const msg =
+        err instanceof Error ? err.message : "Failed to approve peer";
       this.callbacks.onPhaseChange("error", msg);
       this.callbacks.onError(msg);
     }
   }
 
   public async rejectPeer(): Promise<void> {
-    if (this.role !== "host" || !this.code || !this.token) return;
+    if (this.role !== "host" || !this.code) return;
+    const rejectedPeerId = this.remoteClientId;
     this.approvalRequested = false;
+    this.remoteClientId = "";
 
+    if (this.transport === "serverless-wss") {
+      if (rejectedPeerId) {
+        await this.serverlessChannel
+          ?.send({
+            kind: "reject",
+            from: this.myClientId,
+            to: rejectedPeerId,
+          })
+          .catch(() => {});
+      }
+      this.callbacks.onPhaseChange("waiting_for_peer");
+      this.callbacks.onToast("Connection declined. Key remains active.", "info");
+      return;
+    }
+
+    if (!this.token) return;
     try {
       await fetch("/api/signal", {
         method: "POST",
@@ -340,10 +754,11 @@ export class SwiftBeamEngine {
     });
     this.pc = pc;
     this.remoteDescSet = false;
+    this.initialSdpSent = false;
     this.queuedRemoteIce = [];
 
     pc.onicecandidate = (event) => {
-      if (event.candidate) {
+      if (event.candidate && this.initialSdpSent) {
         this.queueLocalIceCandidate(event.candidate.toJSON());
       }
     };
@@ -366,7 +781,10 @@ export class SwiftBeamEngine {
           );
         }
       } else if (state === "disconnected" && this.peerConnectedOnce) {
-        this.callbacks.onToast("Connection interrupted — attempting recovery...", "warning");
+        this.callbacks.onToast(
+          "Connection interrupted — attempting recovery...",
+          "warning"
+        );
       }
     };
 
@@ -439,6 +857,11 @@ export class SwiftBeamEngine {
     this.peerConnectedOnce = true;
     this.updateNegotiatedChunkSize();
     this.stopSignalingPoll();
+    this.clearPeerJoinTimers();
+    if (this.hostExpiryTimer) {
+      clearTimeout(this.hostExpiryTimer);
+      this.hostExpiryTimer = null;
+    }
     this.cleanupSignalingRoom();
     this.callbacks.onPhaseChange("connected");
     this.startStatsMonitor();
@@ -452,7 +875,10 @@ export class SwiftBeamEngine {
   private updateNegotiatedChunkSize(): void {
     const maxMsg = this.pc?.sctp?.maxMessageSize;
     if (maxMsg && Number.isFinite(maxMsg) && maxMsg > HEADER_BYTES + 16384) {
-      const safe = Math.min(MAX_CHUNK_SIZE, Math.floor((maxMsg - HEADER_BYTES - 1024) / 4096) * 4096);
+      const safe = Math.min(
+        MAX_CHUNK_SIZE,
+        Math.floor((maxMsg - HEADER_BYTES - 1024) / 4096) * 4096
+      );
       this.negotiatedChunkSize = Math.max(16 * 1024, safe);
     } else {
       this.negotiatedChunkSize = DEFAULT_CHUNK_SIZE;
@@ -471,20 +897,28 @@ export class SwiftBeamEngine {
       this.iceFlushTimer = setTimeout(() => {
         this.iceFlushTimer = null;
         void this.flushLocalIce();
-      }, 120);
+      }, 300);
     }
   }
 
   private async flushLocalIce(): Promise<void> {
-    if (
-      !this.code ||
-      !this.token ||
-      !this.role ||
-      this.pendingLocalIce.length === 0 ||
-      this.signalingCleaned
-    ) {
+    if (this.pendingLocalIce.length === 0 || this.signalingCleaned) return;
+
+    if (this.transport === "serverless-wss") {
+      if (!this.serverlessChannel || !this.remoteClientId) return;
+      const batch = this.pendingLocalIce.splice(0, 64);
+      await this.serverlessChannel
+        .send({
+          kind: "ice",
+          from: this.myClientId,
+          to: this.remoteClientId,
+          candidates: batch,
+        })
+        .catch(() => {});
       return;
     }
+
+    if (!this.code || !this.token || !this.role) return;
     const batch = this.pendingLocalIce.splice(0, 64);
     try {
       await fetch("/api/signal", {
@@ -505,6 +939,7 @@ export class SwiftBeamEngine {
 
   private startSignalingPoll(): void {
     this.stopSignalingPoll();
+    this.consecutive404s = 0;
     this.pollTimer = setInterval(() => {
       void this.pollSignalingOnce();
     }, POLL_INTERVAL_MS);
@@ -519,21 +954,38 @@ export class SwiftBeamEngine {
   }
 
   private async pollSignalingOnce(): Promise<void> {
-    if (this.disposed || !this.code || !this.token || !this.role) return;
+    if (
+      this.disposed ||
+      this.transport !== "rest" ||
+      !this.code ||
+      !this.token ||
+      !this.role
+    ) {
+      return;
+    }
 
     try {
       const url = `/api/signal?code=${encodeURIComponent(this.code)}&role=${this.role}&token=${encodeURIComponent(this.token)}&sinceIce=${this.seenRemoteIce}`;
       const res = await fetch(url, { cache: "no-store" });
       if (res.status === 404) {
-        if (!this.peerConnectedOnce) {
+        // Never abort an active WebRTC handshake that already exchanged SDP
+        if (this.peerConnectedOnce || this.answerPosted || this.answerApplied) {
+          this.stopSignalingPoll();
+          return;
+        }
+        this.consecutive404s += 1;
+        if (this.consecutive404s >= 3) {
           this.stopSignalingPoll();
           this.callbacks.onPhaseChange("error", "Session expired");
-          this.callbacks.onError("4-digit security key expired. Generate a new key.");
+          this.callbacks.onError(
+            "4-digit security key expired. Generate a new key."
+          );
         }
         return;
       }
       if (!res.ok) return;
 
+      this.consecutive404s = 0;
       const data = await res.json();
 
       if (this.role === "host") {
@@ -554,7 +1006,9 @@ export class SwiftBeamEngine {
 
         if (data.answer && this.pc && !this.answerApplied) {
           this.answerApplied = true;
-          await this.pc.setRemoteDescription(new RTCSessionDescription(data.answer));
+          await this.pc.setRemoteDescription(
+            new RTCSessionDescription(data.answer)
+          );
           this.remoteDescSet = true;
           await this.drainQueuedRemoteIce();
         }
@@ -578,6 +1032,8 @@ export class SwiftBeamEngine {
 
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
+          await this.waitForIceGathering(pc, 1100);
+          const finalAnswer = pc.localDescription || answer;
 
           await fetch("/api/signal", {
             method: "POST",
@@ -587,19 +1043,23 @@ export class SwiftBeamEngine {
               code: this.code,
               token: this.token,
               answer: {
-                type: answer.type,
-                sdp: answer.sdp,
+                type: "answer",
+                sdp: finalAnswer.sdp || "",
               },
             }),
           });
+          this.initialSdpSent = true;
         }
       }
 
       if (Array.isArray(data.ice) && data.ice.length > 0) {
-        this.seenRemoteIce = data.iceTotal ?? this.seenRemoteIce + data.ice.length;
+        this.seenRemoteIce =
+          data.iceTotal ?? this.seenRemoteIce + data.ice.length;
         for (const cand of data.ice as SerializedIceCandidate[]) {
           if (this.pc && this.remoteDescSet) {
-            await this.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+            await this.pc
+              .addIceCandidate(new RTCIceCandidate(cand))
+              .catch(() => {});
           } else {
             this.queuedRemoteIce.push(cand);
           }
@@ -619,17 +1079,27 @@ export class SwiftBeamEngine {
   }
 
   private cleanupSignalingRoom(): void {
-    if (this.signalingCleaned || !this.code || !this.token) return;
+    if (this.signalingCleaned) return;
     this.signalingCleaned = true;
-    // Wait briefly so any final ICE candidates settle before deleting the signaling record
+
+    if (this.transport === "serverless-wss") {
+      const ch = this.serverlessChannel;
+      setTimeout(() => {
+        ch?.close();
+      }, 3000);
+      return;
+    }
+
+    if (!this.code || !this.token) return;
     const code = this.code;
     const token = this.token;
+    // Wait 15s so slower mobile peers finish receiving any trailing ICE candidates
     setTimeout(() => {
       fetch(
         `/api/signal?code=${encodeURIComponent(code)}&token=${encodeURIComponent(token)}`,
         { method: "DELETE" }
       ).catch(() => {});
-    }, 4000);
+    }, 15_000);
   }
 
   private startStatsMonitor(): void {
@@ -661,7 +1131,10 @@ export class SwiftBeamEngine {
             report.type === "local-candidate" ||
             report.type === "remote-candidate"
           ) {
-            candidates.set(report.id, report as unknown as Record<string, unknown>);
+            candidates.set(
+              report.id,
+              report as unknown as Record<string, unknown>
+            );
           }
           if (report.type === "candidate-pair") {
             const r = report as unknown as Record<string, unknown>;
@@ -680,10 +1153,19 @@ export class SwiftBeamEngine {
           }
           const local = candidates.get(String(pair.localCandidateId || ""));
           const remote = candidates.get(String(pair.remoteCandidateId || ""));
-          localCandidateType = typeof local?.candidateType === "string" ? local.candidateType : null;
-          remoteCandidateType = typeof remote?.candidateType === "string" ? remote.candidateType : null;
+          localCandidateType =
+            typeof local?.candidateType === "string"
+              ? local.candidateType
+              : null;
+          remoteCandidateType =
+            typeof remote?.candidateType === "string"
+              ? remote.candidateType
+              : null;
 
-          if (localCandidateType === "relay" || remoteCandidateType === "relay") {
+          if (
+            localCandidateType === "relay" ||
+            remoteCandidateType === "relay"
+          ) {
             pathType = "relay";
           } else if (
             localCandidateType === "host" &&
@@ -862,7 +1344,6 @@ export class SwiftBeamEngine {
       };
       ch.addEventListener("bufferedamountlow", done, { once: true });
       ch.addEventListener("close", done, { once: true });
-      // Safety fallback check in case bufferedAmount already drained
       if (ch.bufferedAmount < BUFFER_LOW_THRESHOLD) {
         done();
       }
@@ -875,7 +1356,10 @@ export class SwiftBeamEngine {
 
     try {
       const unsentEntries = this.outgoingQueue.filter((e) => !e.manifestSent);
-      if (unsentEntries.length > 0 && this.controlChannel?.readyState === "open") {
+      if (
+        unsentEntries.length > 0 &&
+        this.controlChannel?.readyState === "open"
+      ) {
         const byBatch = new Map<string, FileManifestItem[]>();
         for (const e of unsentEntries) {
           e.manifestSent = true;
@@ -918,7 +1402,6 @@ export class SwiftBeamEngine {
     let ewmaSpeed = 0;
 
     try {
-      // Handle 0-byte files cleanly
       if (file.size === 0) {
         this.sendControl({
           type: "file-end",
@@ -931,7 +1414,6 @@ export class SwiftBeamEngine {
         return;
       }
 
-      // Read in 4 MB slabs from disk to minimize File.slice() syscall overhead
       const SLAB_SIZE = Math.max(chunkSize * 16, 2 * 1024 * 1024);
 
       while (offset < file.size && !this.disposed) {
@@ -966,7 +1448,6 @@ export class SwiftBeamEngine {
             throw new Error("Connection closed during transfer");
           }
 
-          // Zero-copy binary frame: [4B fileId][4B chunkIndex][8B byteOffset][payload]
           const frame = new ArrayBuffer(HEADER_BYTES + len);
           const header = new DataView(frame);
           header.setUint32(0, manifest.id, false);
@@ -986,7 +1467,9 @@ export class SwiftBeamEngine {
           if (dt >= 0.14 || offset >= file.size) {
             const instantSpeed = dt > 0 ? (offset - lastBytes) / dt : 0;
             ewmaSpeed =
-              ewmaSpeed === 0 ? instantSpeed : ewmaSpeed * 0.65 + instantSpeed * 0.35;
+              ewmaSpeed === 0
+                ? instantSpeed
+                : ewmaSpeed * 0.65 + instantSpeed * 0.35;
             state.speedBps = ewmaSpeed;
             const remaining = Math.max(0, file.size - offset);
             state.etaSeconds = ewmaSpeed > 0 ? remaining / ewmaSpeed : null;
@@ -1011,7 +1494,8 @@ export class SwiftBeamEngine {
       });
     } catch (err) {
       state.status = "failed";
-      state.error = err instanceof Error ? err.message : "Transfer interrupted";
+      state.error =
+        err instanceof Error ? err.message : "Transfer interrupted";
       state.speedBps = 0;
       state.etaSeconds = null;
       this.emitTransfers();
@@ -1198,7 +1682,6 @@ export class SwiftBeamEngine {
     const tracker = await this.ensureIncomingTracker(fileId);
     if (!tracker || tracker.cancelled) return;
 
-    // Buffer out-of-order chunks arriving across parallel channels
     const copy = new Uint8Array(payload.byteLength);
     copy.set(payload);
     tracker.reorderBuffer.set(chunkIndex, copy);
@@ -1227,14 +1710,16 @@ export class SwiftBeamEngine {
         const now = performance.now();
         const dt = (now - tracker.lastTickTime) / 1000;
         if (dt >= 0.14 || tracker.bytesReceived >= state.size) {
-          const instant = dt > 0 ? (tracker.bytesReceived - tracker.lastTickBytes) / dt : 0;
+          const instant =
+            dt > 0 ? (tracker.bytesReceived - tracker.lastTickBytes) / dt : 0;
           tracker.ewmaSpeed =
             tracker.ewmaSpeed === 0
               ? instant
               : tracker.ewmaSpeed * 0.65 + instant * 0.35;
           state.speedBps = tracker.ewmaSpeed;
           const rem = Math.max(0, state.size - tracker.bytesReceived);
-          state.etaSeconds = tracker.ewmaSpeed > 0 ? rem / tracker.ewmaSpeed : null;
+          state.etaSeconds =
+            tracker.ewmaSpeed > 0 ? rem / tracker.ewmaSpeed : null;
           tracker.lastTickTime = now;
           tracker.lastTickBytes = tracker.bytesReceived;
           this.emitTransfers();
@@ -1280,8 +1765,7 @@ export class SwiftBeamEngine {
     this.incomingTrackers.delete(fileId);
 
     const actualCrc = tracker.crc.digestHex();
-    const verified =
-      !tracker.expectedCrc || actualCrc === tracker.expectedCrc;
+    const verified = !tracker.expectedCrc || actualCrc === tracker.expectedCrc;
 
     const stored = await tracker.sink.close();
     this.receivedStorage.set(fileId, stored);
@@ -1308,7 +1792,9 @@ export class SwiftBeamEngine {
   }
 
   private emitTransfers(): void {
-    const list = Array.from(this.transfers.values()).sort((a, b) => b.id - a.id);
+    const list = Array.from(this.transfers.values()).sort(
+      (a, b) => b.id - a.id
+    );
     this.callbacks.onTransfersChange(list);
   }
 
@@ -1320,7 +1806,12 @@ export class SwiftBeamEngine {
         // Ignore
       }
     }
-    if (this.code && this.token && !this.signalingCleaned) {
+    if (
+      this.transport === "rest" &&
+      this.code &&
+      this.token &&
+      !this.signalingCleaned
+    ) {
       fetch(
         `/api/signal?code=${encodeURIComponent(this.code)}&token=${encodeURIComponent(this.token)}`,
         { method: "DELETE" }
@@ -1342,6 +1833,15 @@ export class SwiftBeamEngine {
 
   private resetInternal(clearTransfers: boolean): void {
     this.stopSignalingPoll();
+    this.clearPeerJoinTimers();
+    if (this.hostExpiryTimer) {
+      clearTimeout(this.hostExpiryTimer);
+      this.hostExpiryTimer = null;
+    }
+    if (this.serverlessChannel) {
+      this.serverlessChannel.close();
+      this.serverlessChannel = null;
+    }
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -1365,6 +1865,10 @@ export class SwiftBeamEngine {
     this.role = null;
     this.code = null;
     this.token = null;
+    this.myClientId = "";
+    this.remoteClientId = "";
+    this.peerAckedByHost = false;
+    this.consecutive404s = 0;
     this.pendingLocalIce = [];
     this.seenRemoteIce = 0;
     this.remoteDescSet = false;

@@ -15,10 +15,11 @@ SwiftBeam lets any two devices anywhere in the world transfer **any file type, f
   - Sender **Approval Gate** modal before any WebRTC handshake completes.
   - Mandatory WebRTC DTLS end-to-end encryption + deterministic **SAS Verification Fingerprint** + real-time **CRC-32 integrity check** per file.
 
-## Deploying on Vercel (1-Click)
+## Deploying on Vercel (Zero-Config 1-Click)
 
-1. Import this repository (`rajarya83400/swiftbeam`) in [Vercel](https://vercel.com/new) and click **Deploy**.
-2. **Recommended (30 seconds — Free Tier):** For 100% multi-region serverless 4-digit key reliability across all Vercel edge/lambda instances, attach **Upstash Redis** from the Vercel Marketplace (Storage → Marketplace → Upstash Redis). It automatically sets `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL` / `KV_REST_API_TOKEN`).
+1. Import this repository (`rajarya83400/swiftbeam`) in [Vercel](https://vercel.com/new) and click **Deploy** — **no environment variables required!**
+   - Out-of-the-box on Vercel, SwiftBeam automatically uses **AES-GCM-256 encrypted real-time serverless WebSocket signaling** over standard port 443 (`wss://`), so 4-digit keys pair reliably worldwide across all serverless instances without requiring a database.
+2. **Optional (Private First-Party Signaling):** If you want 100% first-party signaling with per-IP server-side rate limiting, attach free **Upstash Redis** from Vercel Marketplace (`Storage → Marketplace → Upstash Redis`). SwiftBeam automatically detects `UPSTASH_REDIS_REST_URL` / `KV_REST_API_URL` and switches seamlessly.
 3. **Optional (For Strict Corporate/College Firewalls):** Add free TURN relay credentials from **Cloudflare Calls TURN** or **Metered.ca**:
    - Cloudflare TURN: `CLOUDFLARE_TURN_TOKEN_ID` + `CLOUDFLARE_TURN_API_TOKEN`
    - Or Metered.ca: `METERED_DOMAIN` + `METERED_API_KEY`
