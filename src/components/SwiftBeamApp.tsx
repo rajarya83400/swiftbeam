@@ -5,9 +5,9 @@ import Link from "next/link";
 import QRCode from "qrcode";
 import {
   ArrowRight,
-  Award,
   Check,
   Copy,
+  Cpu,
   FilePlus2,
   FolderInput,
   FolderOpen,
@@ -17,7 +17,6 @@ import {
   Laptop,
   Link2,
   Lock,
-  Monitor,
   Moon,
   Radio,
   Send,
@@ -31,8 +30,8 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { InteractiveBeamCanvas } from "@/components/InteractiveBeamCanvas";
 import { KeyInput } from "@/components/KeyInput";
-import { RKFurnitureShowcase } from "@/components/RKFurnitureShowcase";
 import { TransferList } from "@/components/TransferList";
 import { detectDeviceInfo, formatBytes } from "@/lib/device";
 import {
@@ -58,33 +57,49 @@ interface ToastItem {
   tone: "info" | "success" | "warning" | "error";
 }
 
-type ThemeMode = "system" | "light" | "dark";
+type ThemeMode = "dark" | "light";
+
+const SIM_SIZES = [
+  { id: "100mb", label: "100 MB", mb: 100 },
+  { id: "1gb", label: "1 GB", mb: 1024 },
+  { id: "5gb", label: "5 GB", mb: 5120 },
+  { id: "25gb", label: "25 GB", mb: 25600 },
+] as const;
 
 const FAQ_ITEMS = [
   {
     q: "How does 4-digit security key pairing stay safe?",
-    a: "Every 4-digit key is cryptographically random, expires automatically in 5 minutes, and is protected by a Sender Approval Gate modal. Even if someone guesses a code, zero bytes transfer unless you click Accept & Connect. Once connected, WebRTC enforces DTLS encryption and displays a matching E2E SAS verification code on both screens.",
+    a: "Every 4-digit key is cryptographically random, auto-expires in 5 minutes, and sits behind a Sender Approval Gate modal. Zero bytes leave your device unless you approve the incoming peer. Once paired, WebRTC enforces DTLS encryption and displays a matching E2E SAS verification code on both screens.",
   },
   {
-    q: "Can I transfer complete folders and multi-GB files?",
-    a: "Yes. Drag and drop any folder (or use Select Folder) to preserve the full nested directory hierarchy. Desktop Chrome/Edge users can pick a destination folder to stream gigabytes directly to disk with flat RAM usage. Mobile, Safari, and Firefox users get OPFS disk buffering plus 1-click ZIP bundle downloads.",
+    q: "Can I transfer complete nested folders and multi-GB files?",
+    a: "Yes. Drop any folder or use Select Folder to preserve the complete directory tree. On desktop Chrome/Edge you can select a destination folder to stream gigabytes directly to disk with flat RAM. On mobile, Safari, and Firefox, SwiftBeam buffers large files in OPFS and provides 1-click ZIP bundle downloads.",
   },
   {
-    q: "Why is SwiftBeam faster than traditional file sharing sites?",
-    a: "Traditional sites force you to upload 100% of your file to a cloud server before the receiver can even start downloading (2x time). SwiftBeam streams directly device-to-device over 2 parallel WebRTC data lanes — hitting 50–100+ MB/s on local Wi-Fi and full fiber/5G speed over the internet.",
+    q: "Why is direct P2P twice as fast as cloud upload links?",
+    a: "Cloud tools make you upload 100% of your file to a server before the receiver can even begin downloading (2x total wait). SwiftBeam streams chunks directly device-to-device across parallel WebRTC lanes — starting download on the receiver the exact millisecond you hit send.",
   },
   {
-    q: "Are my files ever stored on a server?",
-    a: "Never. Your files move directly between the two paired browsers over an encrypted peer-to-peer tunnel. Only tiny encrypted handshake packets are exchanged for 1 second during pairing.",
+    q: "Are my files ever saved on a server?",
+    a: "Never. All file bytes travel strictly peer-to-peer between the two paired browsers over an encrypted WebRTC tunnel.",
   },
 ];
+
+function formatSimDuration(seconds: number): string {
+  if (seconds < 1) return "< 1 sec";
+  if (seconds < 60) return `${Math.round(seconds)} sec`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.round(seconds % 60);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
 
 export function SwiftBeamApp() {
   const [mode, setMode] = useState<"send" | "receive">("send");
   const [phase, setPhase] = useState<EnginePhase>("idle");
   const [phaseDetail, setPhaseDetail] = useState<string>("");
-  const [theme, setTheme] = useState<ThemeMode>("system");
+  const [theme, setTheme] = useState<ThemeMode>("dark");
   const [headerScrolled, setHeaderScrolled] = useState<boolean>(false);
+  const [simSizeId, setSimSizeId] = useState<(typeof SIM_SIZES)[number]["id"]>("1gb");
 
   const [myDevice, setMyDevice] = useState<PeerDeviceInfo>({
     name: "This Device",
@@ -105,9 +120,7 @@ export function SwiftBeamApp() {
 
   // Receiver state
   const [joinCode, setJoinCode] = useState<string>("");
-  const [connectedPeer, setConnectedPeer] = useState<PeerDeviceInfo | null>(
-    null
-  );
+  const [connectedPeer, setConnectedPeer] = useState<PeerDeviceInfo | null>(null);
 
   // Connected session state
   const [transfers, setTransfers] = useState<TransferItemState[]>([]);
@@ -124,8 +137,7 @@ export function SwiftBeamApp() {
     sasCode: null,
   });
   const [directFolderName, setDirectFolderName] = useState<string | null>(null);
-  const [directSaveAvailable, setDirectSaveAvailable] =
-    useState<boolean>(false);
+  const [directSaveAvailable, setDirectSaveAvailable] = useState<boolean>(false);
 
   // Text snippets
   const [snippets, setSnippets] = useState<TextSnippetMessage[]>([]);
@@ -143,7 +155,6 @@ export function SwiftBeamApp() {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const approvalDialogRef = useRef<HTMLDialogElement | null>(null);
   const scrollRibbonRef = useRef<HTMLDivElement | null>(null);
-  const workspaceCardRef = useRef<HTMLElement | null>(null);
 
   const announce = useCallback((message: string) => {
     setLiveAnnouncement(message);
@@ -175,21 +186,31 @@ export function SwiftBeamApp() {
     [announce]
   );
 
-  // Pointer-reactive spotlight helper (zero React re-renders)
-  const updatePointerSpotlight = useCallback(
-    (e: React.PointerEvent<HTMLElement>) => {
-      const target = e.currentTarget;
-      const rect = target.getBoundingClientRect();
+  // 3D magnetic tilt + specular spotlight tracking (pure CSS custom properties, 0 re-renders)
+  const handleTiltMove = useCallback(
+    (e: React.PointerEvent<HTMLElement>, maxDeg = 3.2) => {
+      const el = e.currentTarget;
+      const rect = el.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
-      const x = ((e.clientX - rect.left) / rect.width) * 100;
-      const y = ((e.clientY - rect.top) / rect.height) * 100;
-      target.style.setProperty("--mouse-x", `${x.toFixed(1)}%`);
-      target.style.setProperty("--mouse-y", `${y.toFixed(1)}%`);
+      const px = (e.clientX - rect.left) / rect.width;
+      const py = (e.clientY - rect.top) / rect.height;
+      const rx = (0.5 - py) * (maxDeg * 2);
+      const ry = (px - 0.5) * (maxDeg * 2);
+      el.style.setProperty("--mouse-x", `${(px * 100).toFixed(1)}%`);
+      el.style.setProperty("--mouse-y", `${(py * 100).toFixed(1)}%`);
+      el.style.setProperty("--rx", `${rx.toFixed(2)}deg`);
+      el.style.setProperty("--ry", `${ry.toFixed(2)}deg`);
     },
     []
   );
 
-  // Scroll header elevation + progressive fallbacks for scroll-driven animations
+  const handleTiltLeave = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    const el = e.currentTarget;
+    el.style.setProperty("--rx", "0deg");
+    el.style.setProperty("--ry", "0deg");
+  }, []);
+
+  // Scroll ribbon + progressive fallback for scroll-driven animations
   useEffect(() => {
     if (typeof window === "undefined") return;
 
@@ -198,11 +219,12 @@ export function SwiftBeamApp() {
       CSS.supports("animation-timeline", "scroll()");
 
     const handleScroll = () => {
-      setHeaderScrolled(window.scrollY > 16);
+      setHeaderScrolled(window.scrollY > 14);
       if (!supportsScrollTimeline && scrollRibbonRef.current) {
         const scrollable =
           document.documentElement.scrollHeight - window.innerHeight;
-        const pct = scrollable > 0 ? Math.min(1, window.scrollY / scrollable) : 0;
+        const pct =
+          scrollable > 0 ? Math.min(1, window.scrollY / scrollable) : 0;
         scrollRibbonRef.current.style.transform = `scaleX(${pct})`;
       }
     };
@@ -210,7 +232,6 @@ export function SwiftBeamApp() {
     handleScroll();
     window.addEventListener("scroll", handleScroll, { passive: true });
 
-    // IntersectionObserver fallback when native view() timeline isn't supported
     const supportsViewTimeline =
       typeof CSS !== "undefined" &&
       CSS.supports("(animation-timeline: view()) and (animation-range: entry)");
@@ -308,13 +329,13 @@ export function SwiftBeamApp() {
     };
   }, [pushToast]);
 
-  // Theme application
+  // Apply explicit dark/light theme
   useEffect(() => {
     const root = document.documentElement;
-    if (theme === "system") {
-      root.removeAttribute("data-theme");
+    if (theme === "light") {
+      root.setAttribute("data-theme", "light");
     } else {
-      root.setAttribute("data-theme", theme);
+      root.removeAttribute("data-theme");
     }
   }, [theme]);
 
@@ -360,9 +381,9 @@ export function SwiftBeamApp() {
     let cancelled = false;
     const shareUrl = `${window.location.origin}/?key=${roomCode}`;
     QRCode.toDataURL(shareUrl, {
-      width: 280,
+      width: 284,
       margin: 1,
-      color: { dark: "#101319", light: "#ffffff" },
+      color: { dark: "#0a0d12", light: "#ffffff" },
     })
       .then((url) => {
         if (!cancelled) setQrDataUrl(url);
@@ -387,6 +408,29 @@ export function SwiftBeamApp() {
     () => stagedFiles.reduce((acc, f) => acc + f.file.size, 0),
     [stagedFiles]
   );
+
+  const isTransferringNow = useMemo(
+    () => transfers.some((t) => t.status === "transferring"),
+    [transfers]
+  );
+
+  const simSpec = useMemo(() => {
+    const selected =
+      SIM_SIZES.find((s) => s.id === simSizeId) || SIM_SIZES[1];
+    const mb = selected.mb;
+    const lanSec = mb / 90; // 90 MB/s Wi-Fi 6 LAN
+    const wanSec = mb / 28; // 28 MB/s direct fiber/5G P2P
+    const cloudSec = (mb / 12) * 2 + 4; // Upload + server process + Download
+    return {
+      label: selected.label,
+      lanTime: formatSimDuration(lanSec),
+      wanTime: formatSimDuration(wanSec),
+      cloudTime: formatSimDuration(cloudSec),
+      lanPct: Math.min(97, Math.max(82, 96 - Math.log10(mb) * 2.5)),
+      wanPct: Math.min(78, Math.max(58, 76 - Math.log10(mb) * 3)),
+      cloudPct: Math.min(34, Math.max(18, 32 - Math.log10(mb) * 2.8)),
+    };
+  }, [simSizeId]);
 
   const addFilesToQueueOrStage = useCallback(
     (incoming: StagedFile[]) => {
@@ -461,7 +505,7 @@ export function SwiftBeamApp() {
       setDirectFolderName(handle.name);
       pushToast(`Direct disk streaming enabled → "${handle.name}"`, "success");
     } catch {
-      // User cancelled picker
+      // Cancelled
     }
   };
 
@@ -530,12 +574,6 @@ export function SwiftBeamApp() {
     setSnippets([]);
   };
 
-  const cycleTheme = () => {
-    setTheme((prev) =>
-      prev === "system" ? "dark" : prev === "dark" ? "light" : "system"
-    );
-  };
-
   const pathBadgeLabel = useMemo(() => {
     switch (stats.pathType) {
       case "lan":
@@ -559,14 +597,21 @@ export function SwiftBeamApp() {
 
   return (
     <div className="sb-page">
-      {/* Scroll Progress Indicator (Modern Web Guidance: animation-timeline: scroll()) */}
+      {/* Live 60fps Interactive Touch Shockwave & Scroll-Depth Canvas */}
+      <InteractiveBeamCanvas
+        isTransferring={isTransferringNow}
+        isConnected={phase === "connected"}
+        theme={theme}
+      />
+
+      {/* Scroll Progress Beam (Modern Web Guidance) */}
       <div
         ref={scrollRibbonRef}
         className="sb-scroll-progress"
         aria-hidden="true"
       />
 
-      {/* Hidden native inputs for multi-file and nested folder selection */}
+      {/* Hidden native inputs */}
       <input
         ref={fileInputRef}
         id="hidden-file-input"
@@ -592,51 +637,46 @@ export function SwiftBeamApp() {
         }}
       />
 
-      {/* Screen-reader fallback live announcement region */}
+      {/* Screen-reader announcement region */}
       <div className="sr-only" aria-live="polite" role="status">
         {liveAnnouncement}
       </div>
 
-      {/* Sticky Glass Architectural Header */}
+      {/* Floating Glass Header */}
       <div className={`sb-header-wrap ${headerScrolled ? "is-scrolled" : ""}`}>
         <header className="sb-header">
           <Link
             href="/"
             className="sb-brand"
             onClick={(e) => {
-              if (isSessionActive) {
-                e.preventDefault();
-              }
+              if (isSessionActive) e.preventDefault();
             }}
           >
             <span className="sb-logo" aria-hidden="true">
-              <Zap size={18} strokeWidth={2.4} />
+              <Zap size={18} strokeWidth={2.6} />
             </span>
             <span className="sb-brand-name">SwiftBeam</span>
           </Link>
 
-          <nav className="sb-header-nav" aria-label="Page sections">
-            <a href="#how-it-works" className="sb-nav-link">
-              How It Works
+          <nav className="sb-header-nav" aria-label="Navigation">
+            <a href="#architecture" className="sb-nav-link">
+              Engine
             </a>
-            <a href="#speed-compare" className="sb-nav-link">
-              Speed
+            <a href="#speed-sim" className="sb-nav-link">
+              Speed Race
             </a>
             <a href="#faq" className="sb-nav-link">
-              FAQ
-            </a>
-            <a href="#rk-furniture-partner" className="sb-nav-partner">
-              <Award size={13} />
-              RK Furniture • ₹39,000
+              Security &amp; FAQ
             </a>
           </nav>
 
           <div className="sb-header-actions">
             <div className="sb-device-chip" title="Your visible device identity">
+              <span className="sb-live-dot" aria-hidden="true" />
               {myDevice.isMobile ? (
-                <Smartphone size={14} />
+                <Smartphone size={13} />
               ) : (
-                <Laptop size={14} />
+                <Laptop size={13} />
               )}
               <span>{effectiveDevice.name}</span>
             </div>
@@ -645,17 +685,13 @@ export function SwiftBeamApp() {
               id="btn-theme-toggle"
               type="button"
               className="sb-icon-btn"
-              onClick={cycleTheme}
-              aria-label={`Color theme: ${theme}. Click to switch.`}
+              onClick={() =>
+                setTheme((prev) => (prev === "dark" ? "light" : "dark"))
+              }
+              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
               title={`Theme: ${theme}`}
             >
-              {theme === "dark" ? (
-                <Moon size={16} />
-              ) : theme === "light" ? (
-                <Sun size={16} />
-              ) : (
-                <Monitor size={16} />
-              )}
+              {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
             </button>
           </div>
         </header>
@@ -663,43 +699,31 @@ export function SwiftBeamApp() {
 
       {/* Main Content */}
       <main className="sb-main">
-        {phase === "idle" || phase === "error" ? (
-          <section className="sb-hero">
-            <h1>Direct file &amp; folder transfer with a 4-digit key.</h1>
-            <p>
-              Pair any two devices worldwide in seconds. Files and nested
-              folders stream straight device-to-device over encrypted WebRTC
-              lanes — zero cloud upload wait, zero file size limits.
-            </p>
-            <div className="sb-hero-metrics mono">
-              <span className="sb-hero-metric">
-                <Zap size={13} style={{ color: "var(--accent)" }} />
-                Instant P2P Start
-              </span>
-              <span className="sb-hero-metric">
-                <Lock size={13} style={{ color: "var(--success)" }} />
-                DTLS Encrypted + Approval Gate
-              </span>
-              <span className="sb-hero-metric">
-                <FolderOpen size={13} style={{ color: "var(--accent)" }} />
-                Full Folders &amp; Multi-GB Disk Stream
-              </span>
-            </div>
-          </section>
-        ) : null}
-
-        {/* Primary Interactive Workspace Card (Pointer-Reactive Spotlight) */}
+        {/* Asymmetric Command Deck (Above the Fold) */}
         <section
-          ref={workspaceCardRef}
-          className="sb-card sb-spotlight-surface"
-          aria-label="File transfer workspace"
-          onPointerMove={updatePointerSpotlight}
+          className={`sb-deck-grid ${isSessionActive ? "is-expanded" : ""}`}
+          aria-label="SwiftBeam transfer deck"
         >
-          <div className="sb-spotlight-layer" aria-hidden="true" />
+          {/* Left Command Column (shown in idle/error mode) */}
+          {!isSessionActive && (
+            <div className="sb-command-col">
+              <div>
+                <div className="sb-kicker-line mono">
+                  <Radio size={13} />
+                  DIRECT WEBRTC P2P INSTRUMENT
+                </div>
+                <h1 className="sb-hero-title" style={{ marginTop: 12 }}>
+                  Drop. Key. <span>Beam.</span>
+                </h1>
+              </div>
 
-          {/* IDLE / ERROR STATE: Send or Receive Tabs */}
-          {(phase === "idle" || phase === "error") && (
-            <>
+              <p className="sb-hero-sub">
+                Beam any file or nested folder between two devices anywhere on
+                Earth with a 4-digit security key. Zero cloud upload wait,
+                direct encrypted lanes, unlimited gigabytes.
+              </p>
+
+              {/* Hardware Mode Switcher */}
               <div
                 className="sb-tabs"
                 role="tablist"
@@ -719,7 +743,7 @@ export function SwiftBeamApp() {
                   }}
                 >
                   <Upload size={16} />
-                  Send Files / Folder
+                  Send
                 </button>
                 <button
                   id="tab-receive"
@@ -733,250 +757,437 @@ export function SwiftBeamApp() {
                   }}
                 >
                   <HardDriveDownload size={16} />
-                  Receive with 4-Digit Key
+                  Receive Key
                 </button>
               </div>
 
-              {errorMsg && (
-                <div className="sb-banner sb-banner-danger" role="alert">
-                  <span>{errorMsg}</span>
-                  <button
-                    type="button"
-                    className="sb-icon-btn"
-                    aria-label="Dismiss error"
-                    onClick={() => setErrorMsg("")}
-                    style={{ width: 28, height: 28 }}
-                  >
-                    <X size={14} />
-                  </button>
+              {/* Precision Protocol Spec Readout */}
+              <div className="sb-spec-strip">
+                <div className="sb-spec-cell">
+                  <span className="sb-spec-label">Transport</span>
+                  <span className="sb-spec-val mono">2× SCTP Parallel Lanes</span>
                 </div>
-              )}
+                <div className="sb-spec-cell">
+                  <span className="sb-spec-label">Encryption</span>
+                  <span className="sb-spec-val mono">DTLS + SAS Check</span>
+                </div>
+                <div className="sb-spec-cell">
+                  <span className="sb-spec-label">Cloud Storage</span>
+                  <span className="sb-spec-val mono">0 Bytes Stored</span>
+                </div>
+                <div className="sb-spec-cell">
+                  <span className="sb-spec-label">Integrity</span>
+                  <span className="sb-spec-val mono">Live CRC-32 Verified</span>
+                </div>
+              </div>
+            </div>
+          )}
 
-              {mode === "send" ? (
-                <div
-                  style={{ display: "flex", flexDirection: "column", gap: 18 }}
-                >
+          {/* Right Interactive 3D Magnetic Transfer Deck */}
+          <div
+            className="sb-tilt-card sb-deck-card"
+            onPointerMove={(e) => handleTiltMove(e, isSessionActive ? 1.2 : 2.8)}
+            onPointerLeave={handleTiltLeave}
+          >
+            <div className="sb-spotlight-layer" aria-hidden="true" />
+
+            {/* IDLE / ERROR STATE */}
+            {!isSessionActive && (
+              <>
+                {errorMsg && (
+                  <div className="sb-banner sb-banner-danger" role="alert">
+                    <span>{errorMsg}</span>
+                    <button
+                      type="button"
+                      className="sb-icon-btn"
+                      aria-label="Dismiss error"
+                      onClick={() => setErrorMsg("")}
+                      style={{ width: 28, height: 28 }}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                )}
+
+                {mode === "send" ? (
                   <div
-                    id="dropzone-send"
-                    className={`sb-dropzone ${isDragging ? "is-dragging" : ""}`}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setIsDragging(true);
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 18,
                     }}
-                    onDragLeave={() => setIsDragging(false)}
-                    onDrop={(e) => void handleDrop(e)}
                   >
-                    <div className="sb-drop-icon" aria-hidden="true">
-                      <FolderInput size={24} />
-                    </div>
-                    <div>
-                      <p className="sb-drop-title">
-                        Drop any files or full folders here
-                      </p>
-                      <p className="sb-drop-sub">
-                        Videos, APKs, archives, photos, codebases — complete
-                        folder structure preserved automatically
-                      </p>
-                    </div>
-                    <div className="sb-drop-actions">
-                      <button
-                        id="btn-pick-files"
-                        type="button"
-                        className="sb-btn sb-btn-secondary"
+                    <div
+                      id="dropzone-send"
+                      className={`sb-portal-zone ${isDragging ? "is-dragging" : ""}`}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setIsDragging(true);
+                      }}
+                      onDragLeave={() => setIsDragging(false)}
+                      onDrop={(e) => void handleDrop(e)}
+                    >
+                      <div
+                        className="sb-orbital-core"
                         onClick={() => fileInputRef.current?.click()}
+                        role="button"
+                        tabIndex={0}
+                        aria-label="Click to select files"
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            fileInputRef.current?.click();
+                          }
+                        }}
                       >
-                        <FilePlus2 size={16} />
-                        Select Files
-                      </button>
+                        <div className="sb-orbit-ring" aria-hidden="true" />
+                        <div
+                          className="sb-orbit-ring-inner"
+                          aria-hidden="true"
+                        />
+                        <div className="sb-orbital-emitter" aria-hidden="true">
+                          <FolderInput size={24} />
+                        </div>
+                      </div>
+
+                      <div>
+                        <p className="sb-drop-title">
+                          Drop files or entire folders into the beam
+                        </p>
+                        <p className="sb-drop-sub">
+                          Videos, APKs, ZIP archives, photos, codebases — nested
+                          folder hierarchy preserved automatically
+                        </p>
+                      </div>
+
+                      <div className="sb-drop-actions">
+                        <button
+                          id="btn-pick-files"
+                          type="button"
+                          className="sb-btn sb-btn-secondary"
+                          onClick={() => fileInputRef.current?.click()}
+                        >
+                          <FilePlus2 size={16} />
+                          Select Files
+                        </button>
+                        <button
+                          id="btn-pick-folder"
+                          type="button"
+                          className="sb-btn sb-btn-secondary"
+                          onClick={() => folderInputRef.current?.click()}
+                        >
+                          <FolderOpen size={16} />
+                          Select Folder
+                        </button>
+                      </div>
+                    </div>
+
+                    {stagedFiles.length > 0 && (
+                      <div className="sb-staged-box">
+                        <div className="sb-staged-head">
+                          <span className="mono">
+                            {stagedFiles.length}{" "}
+                            {stagedFiles.length === 1 ? "item" : "items"} armed •{" "}
+                            {formatBytes(totalStagedBytes)}
+                          </span>
+                          <button
+                            type="button"
+                            className="sb-btn sb-btn-ghost sb-btn-sm"
+                            onClick={() => setStagedFiles([])}
+                          >
+                            <Trash2 size={13} />
+                            Clear
+                          </button>
+                        </div>
+
+                        <ul className="sb-staged-list">
+                          {stagedFiles.slice(0, 60).map((item, idx) => (
+                            <li
+                              key={`${item.relativePath}-${idx}`}
+                              className="sb-staged-item"
+                            >
+                              <div className="sb-staged-meta">
+                                <span
+                                  className="sb-staged-path"
+                                  title={item.relativePath}
+                                >
+                                  {item.relativePath}
+                                </span>
+                                <span className="sb-staged-size mono">
+                                  {formatBytes(item.file.size)}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                className="sb-icon-btn"
+                                aria-label={`Remove ${item.relativePath}`}
+                                onClick={() =>
+                                  setStagedFiles((prev) =>
+                                    prev.filter((_, i) => i !== idx)
+                                  )
+                                }
+                                style={{ width: 26, height: 26 }}
+                              >
+                                <X size={13} />
+                              </button>
+                            </li>
+                          ))}
+                          {stagedFiles.length > 60 && (
+                            <li
+                              className="sb-staged-item"
+                              style={{
+                                justifyContent: "center",
+                                color: "var(--ink-muted)",
+                              }}
+                            >
+                              + {stagedFiles.length - 60} more files in selected
+                              folders
+                            </li>
+                          )}
+                        </ul>
+                      </div>
+                    )}
+
+                    <div className="sb-send-footer">
+                      <label className="sb-toggle-label">
+                        <input
+                          id="chk-require-approval"
+                          type="checkbox"
+                          checked={requireApproval}
+                          onChange={(e) => setRequireApproval(e.target.checked)}
+                        />
+                        <span>Approval gate before pairing</span>
+                      </label>
+
                       <button
-                        id="btn-pick-folder"
+                        id="btn-generate-key"
                         type="button"
-                        className="sb-btn sb-btn-secondary"
-                        onClick={() => folderInputRef.current?.click()}
+                        className="sb-btn sb-btn-primary sb-btn-lg"
+                        onClick={() => void handleGenerateKey()}
                       >
-                        <FolderOpen size={16} />
-                        Select Folder
+                        Generate 4-Digit Key
+                        <ArrowRight size={17} />
                       </button>
                     </div>
                   </div>
-
-                  {stagedFiles.length > 0 && (
-                    <div className="sb-staged-box">
-                      <div className="sb-staged-head">
-                        <span className="mono">
-                          {stagedFiles.length}{" "}
-                          {stagedFiles.length === 1 ? "item" : "items"} ready •{" "}
-                          {formatBytes(totalStagedBytes)}
-                        </span>
-                        <button
-                          type="button"
-                          className="sb-btn sb-btn-ghost sb-btn-sm"
-                          onClick={() => setStagedFiles([])}
-                        >
-                          <Trash2 size={13} />
-                          Clear all
-                        </button>
+                ) : (
+                  <div className="sb-receive-panel">
+                    <div>
+                      <div
+                        className="sb-kicker-line mono"
+                        style={{ justifyContent: "center", marginBottom: 6 }}
+                      >
+                        <KeyRound size={13} />
+                        SECURITY VAULT PAIRING
                       </div>
-
-                      <ul className="sb-staged-list">
-                        {stagedFiles.slice(0, 60).map((item, idx) => (
-                          <li
-                            key={`${item.relativePath}-${idx}`}
-                            className="sb-staged-item"
-                          >
-                            <div className="sb-staged-meta">
-                              <span
-                                className="sb-staged-path"
-                                title={item.relativePath}
-                              >
-                                {item.relativePath}
-                              </span>
-                              <span className="sb-staged-size mono">
-                                {formatBytes(item.file.size)}
-                              </span>
-                            </div>
-                            <button
-                              type="button"
-                              className="sb-icon-btn"
-                              aria-label={`Remove ${item.relativePath}`}
-                              onClick={() =>
-                                setStagedFiles((prev) =>
-                                  prev.filter((_, i) => i !== idx)
-                                )
-                              }
-                              style={{ width: 26, height: 26 }}
-                            >
-                              <X size={13} />
-                            </button>
-                          </li>
-                        ))}
-                        {stagedFiles.length > 60 && (
-                          <li
-                            className="sb-staged-item"
-                            style={{
-                              justifyContent: "center",
-                              color: "var(--ink-muted)",
-                            }}
-                          >
-                            + {stagedFiles.length - 60} more files in selected
-                            folders
-                          </li>
-                        )}
-                      </ul>
+                      <h2
+                        style={{
+                          margin: 0,
+                          fontSize: "1.4rem",
+                          fontWeight: 700,
+                        }}
+                      >
+                        Enter 4-Digit Security Key
+                      </h2>
+                      <p
+                        style={{
+                          margin: "6px 0 0",
+                          fontSize: "0.88rem",
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        Type or paste the sender&apos;s code to open a direct
+                        encrypted tunnel.
+                      </p>
                     </div>
-                  )}
 
-                  <div className="sb-send-footer">
-                    <label className="sb-toggle-label">
+                    <KeyInput
+                      value={joinCode}
+                      onChange={(val) => {
+                        setJoinCode(val);
+                        if (errorMsg) setErrorMsg("");
+                      }}
+                      onSubmit={() => void handleJoinWithKey()}
+                    />
+
+                    <div className="sb-name-field">
+                      <label htmlFor="input-device-name">Device label:</label>
                       <input
-                        id="chk-require-approval"
-                        type="checkbox"
-                        checked={requireApproval}
-                        onChange={(e) => setRequireApproval(e.target.checked)}
+                        id="input-device-name"
+                        type="text"
+                        className="sb-text-input"
+                        maxLength={40}
+                        value={customDeviceName}
+                        onChange={(e) => setCustomDeviceName(e.target.value)}
+                        placeholder="e.g. Raj's Phone"
                       />
-                      <span>
-                        Require my approval before pairing (recommended)
-                      </span>
-                    </label>
+                    </div>
 
                     <button
-                      id="btn-generate-key"
+                      id="btn-connect-key"
                       type="button"
                       className="sb-btn sb-btn-primary sb-btn-lg"
-                      onClick={() => void handleGenerateKey()}
+                      disabled={joinCode.length !== 4}
+                      onClick={() => void handleJoinWithKey()}
                     >
-                      Generate 4-Digit Security Key
+                      Connect Securely
                       <ArrowRight size={17} />
                     </button>
                   </div>
-                </div>
-              ) : (
-                <div className="sb-receive-panel">
-                  <div>
-                    <h2
-                      style={{
-                        margin: 0,
-                        fontSize: "1.25rem",
-                        fontWeight: 700,
-                      }}
-                    >
-                      Enter the 4-digit security key
-                    </h2>
-                    <p
-                      style={{
-                        margin: "6px 0 0",
-                        fontSize: "0.89rem",
-                        color: "var(--ink-secondary)",
-                      }}
-                    >
-                      Type the sender&apos;s 4-digit key to establish an
-                      encrypted peer-to-peer link.
-                    </p>
+                )}
+              </>
+            )}
+
+            {/* CREATING / WAITING FOR PEER (HOST VAULT VIEW) */}
+            {(phase === "creating_room" ||
+              phase === "waiting_for_peer" ||
+              phase === "approval_needed") && (
+              <div
+                style={{ display: "flex", flexDirection: "column", gap: 22 }}
+              >
+                <div className="sb-session-bar">
+                  <div className="sb-peer-summary">
+                    <Radio size={18} style={{ color: "var(--accent)" }} />
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: "1.02rem" }}>
+                        {phase === "creating_room"
+                          ? "Arming 4-digit security vault..."
+                          : "Share this 4-digit key with the receiver"}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: "0.82rem",
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        Direct P2P stream begins the instant both devices pair.
+                      </div>
+                    </div>
                   </div>
-
-                  <KeyInput
-                    value={joinCode}
-                    onChange={(val) => {
-                      setJoinCode(val);
-                      if (errorMsg) setErrorMsg("");
-                    }}
-                    onSubmit={() => void handleJoinWithKey()}
-                  />
-
-                  <div className="sb-name-field">
-                    <label htmlFor="input-device-name">Your device name:</label>
-                    <input
-                      id="input-device-name"
-                      type="text"
-                      className="sb-text-input"
-                      maxLength={40}
-                      value={customDeviceName}
-                      onChange={(e) => setCustomDeviceName(e.target.value)}
-                      placeholder="e.g. Raj's Phone"
-                    />
-                  </div>
-
                   <button
-                    id="btn-connect-key"
+                    id="btn-cancel-waiting"
                     type="button"
-                    className="sb-btn sb-btn-primary sb-btn-lg"
-                    disabled={joinCode.length !== 4}
-                    onClick={() => void handleJoinWithKey()}
+                    className="sb-btn sb-btn-secondary sb-btn-sm"
+                    onClick={handleResetSession}
                   >
-                    Connect Securely
-                    <ArrowRight size={17} />
+                    Cancel
                   </button>
                 </div>
-              )}
-            </>
-          )}
 
-          {/* CREATING / WAITING FOR PEER (HOST VIEW) */}
-          {(phase === "creating_room" ||
-            phase === "waiting_for_peer" ||
-            phase === "approval_needed") && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-              <div className="sb-session-bar">
-                <div className="sb-peer-summary">
-                  <Radio size={18} style={{ color: "var(--accent)" }} />
-                  <div>
-                    <div style={{ fontWeight: 700, fontSize: "1rem" }}>
-                      {phase === "creating_room"
-                        ? "Generating 4-digit security key..."
-                        : "Share this 4-digit key with the receiver"}
+                {roomCode && (
+                  <div className="sb-key-stage">
+                    <div className="sb-key-left">
+                      <div
+                        className="sb-key-digits"
+                        aria-label={`4-digit security key: ${roomCode.split("").join(" ")}`}
+                      >
+                        {roomCode.split("").map((digit, i) => (
+                          <span key={i} className="sb-key-digit mono">
+                            {digit}
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className="sb-key-meta">
+                        <span className="sb-badge sb-badge-accent mono">
+                          Expires in {formatCountdown(remainingSecs)}
+                        </span>
+                        <span className="sb-badge sb-badge-neutral">
+                          <Lock size={12} />
+                          {requireApproval ? "Approval Gate ON" : "Auto-Accept ON"}
+                        </span>
+                      </div>
+
+                      <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                        <button
+                          id="btn-copy-key"
+                          type="button"
+                          className="sb-btn sb-btn-primary"
+                          onClick={() => void handleCopyKey()}
+                        >
+                          {copiedKey ? <Check size={15} /> : <Copy size={15} />}
+                          {copiedKey ? "Copied Key" : "Copy Key"}
+                        </button>
+                        <button
+                          id="btn-copy-link"
+                          type="button"
+                          className="sb-btn sb-btn-secondary"
+                          onClick={() => void handleCopyInviteLink()}
+                        >
+                          {copiedLink ? <Check size={15} /> : <Link2 size={15} />}
+                          {copiedLink ? "Link Copied" : "Copy Pairing Link"}
+                        </button>
+                        <button
+                          type="button"
+                          className="sb-btn sb-btn-secondary"
+                          onClick={() => fileInputRef.current?.click()}
+                        >
+                          <FilePlus2 size={15} />
+                          Add Files
+                        </button>
+                      </div>
                     </div>
-                    <div
-                      style={{
-                        fontSize: "0.82rem",
-                        color: "var(--ink-secondary)",
-                      }}
-                    >
-                      Direct encrypted transfer starts immediately once paired.
-                    </div>
+
+                    {qrDataUrl && (
+                      <div className="sb-qr-wrap">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={qrDataUrl}
+                          alt={`QR code for 4-digit pairing key ${roomCode}`}
+                        />
+                        <span className="sb-qr-caption">Scan to Pair</span>
+                      </div>
+                    )}
                   </div>
-                </div>
+                )}
+
+                {transfers.length > 0 && (
+                  <div
+                    style={{
+                      fontSize: "0.84rem",
+                      color: "var(--ink-secondary)",
+                    }}
+                    className="mono"
+                  >
+                    {transfers.length}{" "}
+                    {transfers.length === 1 ? "file" : "files"} queued (
+                    {formatBytes(transfers.reduce((a, b) => a + b.size, 0))}) —
+                    auto-beaming on connect.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* JOINING / AWAITING APPROVAL / NEGOTIATING */}
+            {(phase === "joining_room" ||
+              phase === "awaiting_approval" ||
+              phase === "negotiating") && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  gap: 18,
+                  padding: "32px 12px",
+                  textAlign: "center",
+                }}
+              >
+                <span className="sb-badge sb-badge-accent mono">
+                  KEY {roomCode || joinCode}
+                </span>
+                <h2 style={{ margin: 0, fontSize: "1.3rem" }}>
+                  {phase === "joining_room" && "Locating encrypted channel..."}
+                  {phase === "awaiting_approval" &&
+                    `Waiting for ${connectedPeer?.name || "sender"} to approve...`}
+                  {phase === "negotiating" &&
+                    "Locking direct WebRTC P2P lanes..."}
+                </h2>
+                <progress
+                  className="sb-progress"
+                  style={{ maxWidth: 340 }}
+                  aria-label="Establishing peer-to-peer connection"
+                />
                 <button
-                  id="btn-cancel-waiting"
                   type="button"
                   className="sb-btn sb-btn-secondary sb-btn-sm"
                   onClick={handleResetSession}
@@ -984,522 +1195,427 @@ export function SwiftBeamApp() {
                   Cancel
                 </button>
               </div>
+            )}
 
-              {roomCode && (
-                <div className="sb-key-stage">
-                  <div className="sb-key-left">
-                    <div
-                      className="sb-key-digits"
-                      aria-label={`4-digit security key: ${roomCode.split("").join(" ")}`}
-                    >
-                      {roomCode.split("").map((digit, i) => (
-                        <span key={i} className="sb-key-digit mono">
-                          {digit}
+            {/* CONNECTED OR DISCONNECTED SESSION VIEW */}
+            {(phase === "connected" || phase === "disconnected") && (
+              <div
+                style={{ display: "flex", flexDirection: "column", gap: 18 }}
+              >
+                <div className="sb-session-bar">
+                  <div className="sb-peer-summary">
+                    <span
+                      className="sb-status-indicator"
+                      style={{
+                        background:
+                          phase === "connected"
+                            ? "var(--accent)"
+                            : "var(--amber)",
+                      }}
+                    />
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: "1.04rem" }}>
+                        {phase === "connected"
+                          ? `Connected to ${connectedPeer?.name || "Peer Device"}`
+                          : phaseDetail || "Session Disconnected"}
+                      </div>
+                      <div className="sb-telemetry-row" style={{ marginTop: 5 }}>
+                        <span
+                          className={`sb-badge ${
+                            stats.pathType === "relay"
+                              ? "sb-badge-warning"
+                              : "sb-badge-success"
+                          }`}
+                        >
+                          <Wifi size={12} />
+                          {pathBadgeLabel}
+                          {stats.rttMs !== null ? ` • ${stats.rttMs}ms` : ""}
                         </span>
-                      ))}
-                    </div>
 
-                    <div className="sb-key-meta">
-                      <span className="sb-badge sb-badge-accent mono">
-                        Expires in {formatCountdown(remainingSecs)}
-                      </span>
-                      <span className="sb-badge sb-badge-neutral">
-                        <Lock size={12} />
-                        {requireApproval ? "Approval Gate ON" : "Auto-Accept ON"}
-                      </span>
-                    </div>
+                        <span className="sb-badge sb-badge-neutral mono">
+                          {stats.activeChannels || 2}× Lanes •{" "}
+                          {Math.round(stats.negotiatedChunkSize / 1024)} KB chunks
+                        </span>
 
-                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                      <button
-                        id="btn-copy-key"
-                        type="button"
-                        className="sb-btn sb-btn-primary"
-                        onClick={() => void handleCopyKey()}
-                      >
-                        {copiedKey ? <Check size={15} /> : <Copy size={15} />}
-                        {copiedKey ? "Copied Key" : "Copy Key"}
-                      </button>
-                      <button
-                        id="btn-copy-link"
-                        type="button"
-                        className="sb-btn sb-btn-secondary"
-                        onClick={() => void handleCopyInviteLink()}
-                      >
-                        {copiedLink ? <Check size={15} /> : <Link2 size={15} />}
-                        {copiedLink ? "Link Copied" : "Copy Pairing Link"}
-                      </button>
-                      <button
-                        type="button"
-                        className="sb-btn sb-btn-secondary"
-                        onClick={() => fileInputRef.current?.click()}
-                      >
-                        <FilePlus2 size={15} />
-                        Add More Files
-                      </button>
+                        {stats.sasCode && (
+                          <span
+                            className="sb-badge sb-badge-success mono"
+                            title="Verify this code matches on both devices to confirm end-to-end encryption"
+                          >
+                            <ShieldCheck size={12} />
+                            E2E {stats.sasCode}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
 
-                  {qrDataUrl && (
-                    <div className="sb-qr-wrap">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={qrDataUrl}
-                        alt={`QR code for 4-digit pairing key ${roomCode}`}
+                  <button
+                    id="btn-disconnect"
+                    type="button"
+                    className="sb-btn sb-btn-danger sb-btn-sm"
+                    onClick={handleResetSession}
+                  >
+                    <Unplug size={14} />
+                    {phase === "connected" ? "Disconnect" : "New Session"}
+                  </button>
+                </div>
+
+                {phase === "connected" && directSaveAvailable && (
+                  <div className="sb-banner">
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 10 }}
+                    >
+                      <HardDriveDownload
+                        size={17}
+                        style={{ color: "var(--accent)", flexShrink: 0 }}
                       />
-                      <span className="sb-qr-caption">Scan on phone</span>
+                      <span>
+                        {directFolderName ? (
+                          <>
+                            Direct disk streaming active →{" "}
+                            <strong>{directFolderName}</strong>
+                          </>
+                        ) : (
+                          <>
+                            Receiving multi-GB files or folders? Pick a folder
+                            to stream straight to disk.
+                          </>
+                        )}
+                      </span>
+                    </div>
+                    <button
+                      id="btn-choose-save-folder"
+                      type="button"
+                      className="sb-btn sb-btn-secondary sb-btn-sm"
+                      onClick={() => void handleChooseDirectFolder()}
+                    >
+                      <FolderOpen size={14} />
+                      {directFolderName ? "Change Folder" : "Choose Folder"}
+                    </button>
+                  </div>
+                )}
+
+                {phase === "connected" && (
+                  <div
+                    id="dropzone-connected"
+                    className={`sb-portal-zone is-compact ${isDragging ? "is-dragging" : ""}`}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDragging(true);
+                    }}
+                    onDragLeave={() => setIsDragging(false)}
+                    onDrop={(e) => void handleDrop(e)}
+                  >
+                    <div>
+                      <p
+                        className="sb-drop-title"
+                        style={{ fontSize: "0.96rem" }}
+                      >
+                        Beam more files or folders (bidirectional)
+                      </p>
+                      <p className="sb-drop-sub" style={{ marginTop: 2 }}>
+                        Drag &amp; drop here — both devices can send at the same
+                        time
+                      </p>
+                    </div>
+                    <div className="sb-drop-actions">
+                      <button
+                        type="button"
+                        className="sb-btn sb-btn-primary sb-btn-sm"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <FilePlus2 size={14} />
+                        Send Files
+                      </button>
+                      <button
+                        type="button"
+                        className="sb-btn sb-btn-secondary sb-btn-sm"
+                        onClick={() => folderInputRef.current?.click()}
+                      >
+                        <FolderOpen size={14} />
+                        Send Folder
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <TransferList
+                  items={transfers}
+                  isPaused={isPaused}
+                  isZipping={isZipping}
+                  onTogglePause={() => {
+                    const next = !isPaused;
+                    setIsPaused(next);
+                    engineRef.current?.setPaused(next);
+                  }}
+                  onCancelFile={(id) => engineRef.current?.cancelFile(id)}
+                  onDownloadFile={(id) => void handleDownloadFile(id)}
+                  onDownloadAllZip={() => void handleDownloadAllZip()}
+                />
+
+                <div className="sb-snippets-box">
+                  <div
+                    style={{
+                      fontSize: "0.82rem",
+                      fontWeight: 700,
+                      color: "var(--ink-secondary)",
+                      letterSpacing: "0.04em",
+                      textTransform: "uppercase",
+                    }}
+                    className="mono"
+                  >
+                    Instant Text &amp; Link Beam
+                  </div>
+
+                  {phase === "connected" && (
+                    <form
+                      className="sb-snippet-form"
+                      onSubmit={handleSendSnippet}
+                    >
+                      <label htmlFor="input-snippet" className="sr-only">
+                        Send text or link
+                      </label>
+                      <input
+                        id="input-snippet"
+                        type="text"
+                        className="sb-text-input"
+                        placeholder="Paste a link, code, or note to beam instantly..."
+                        value={snippetDraft}
+                        onChange={(e) => setSnippetDraft(e.target.value)}
+                      />
+                      <button
+                        id="btn-send-snippet"
+                        type="submit"
+                        className="sb-btn sb-btn-secondary"
+                        disabled={!snippetDraft.trim()}
+                      >
+                        <Send size={14} />
+                        Send
+                      </button>
+                    </form>
+                  )}
+
+                  {snippets.length > 0 && (
+                    <div className="sb-snippet-list">
+                      {snippets.map((item) => (
+                        <div key={item.id} className="sb-snippet-item">
+                          <div style={{ minWidth: 0 }}>
+                            <div
+                              style={{
+                                fontSize: "0.72rem",
+                                color: "var(--ink-muted)",
+                                marginBottom: 2,
+                              }}
+                            >
+                              {item.sender === "self"
+                                ? "You"
+                                : connectedPeer?.name || "Peer"}
+                            </div>
+                            <div className="sb-snippet-text">{item.text}</div>
+                          </div>
+                          <button
+                            type="button"
+                            className="sb-btn sb-btn-ghost sb-btn-sm"
+                            onClick={() => {
+                              navigator.clipboard
+                                .writeText(item.text)
+                                .then(() => pushToast("Copied text", "success"))
+                                .catch(() => {});
+                            }}
+                          >
+                            <Copy size={13} />
+                            Copy
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
-              )}
+              </div>
+            )}
+          </div>
+        </section>
 
-              {transfers.length > 0 && (
-                <div
-                  style={{
-                    fontSize: "0.84rem",
-                    color: "var(--ink-secondary)",
-                  }}
-                  className="mono"
-                >
-                  {transfers.length}{" "}
-                  {transfers.length === 1 ? "file" : "files"} queued (
-                  {formatBytes(transfers.reduce((a, b) => a + b.size, 0))}) —
-                  will auto-send upon pairing.
-                </div>
-              )}
-
-              {/* Subtle Sponsored Partner Strip while waiting */}
-              <RKFurnitureShowcase
-                variant="mini"
-                onCopyOfferCode={(code) =>
-                  pushToast(`Offer code ${code} copied for RK Furniture & Steel!`, "success")
-                }
-              />
+        {/* Scroll-Choreographed 3D Hardware Modules */}
+        <section
+          id="architecture"
+          className="sb-section sb-reveal"
+          aria-labelledby="arch-heading"
+        >
+          <div className="sb-section-head">
+            <div>
+              <div className="sb-kicker-line mono">01 / PROTOCOL ENGINE</div>
+              <h2 id="arch-heading" className="sb-section-title">
+                Built like precision hardware, right in your browser.
+              </h2>
             </div>
-          )}
+          </div>
 
-          {/* JOINING / AWAITING APPROVAL / NEGOTIATING */}
-          {(phase === "joining_room" ||
-            phase === "awaiting_approval" ||
-            phase === "negotiating") && (
+          <div className="sb-modules-grid">
+            <article
+              className="sb-tilt-card sb-module-card"
+              onPointerMove={(e) => handleTiltMove(e, 4.5)}
+              onPointerLeave={handleTiltLeave}
+            >
+              <div className="sb-spotlight-layer" aria-hidden="true" />
+              <div className="sb-module-top">
+                <span className="sb-module-index mono">MODULE 01</span>
+                <span className="sb-module-icon" aria-hidden="true">
+                  <Cpu size={20} />
+                </span>
+              </div>
+              <div>
+                <h3 className="sb-module-title">Zero-Copy Parallel Lanes</h3>
+                <p className="sb-module-desc">
+                  Raw 16-byte binary frames stripe across dual WebRTC SCTP
+                  channels with adaptive 60 KB chunking and tight backpressure.
+                </p>
+              </div>
+            </article>
+
+            <article
+              className="sb-tilt-card sb-module-card"
+              onPointerMove={(e) => handleTiltMove(e, 4.5)}
+              onPointerLeave={handleTiltLeave}
+            >
+              <div className="sb-spotlight-layer" aria-hidden="true" />
+              <div className="sb-module-top">
+                <span className="sb-module-index mono">MODULE 02</span>
+                <span className="sb-module-icon" aria-hidden="true">
+                  <ShieldCheck size={20} />
+                </span>
+              </div>
+              <div>
+                <h3 className="sb-module-title">4-Digit Vault + Approval Gate</h3>
+                <p className="sb-module-desc">
+                  Single-use 5-minute keys, AES-GCM encrypted handshake, sender
+                  approval dialog, and DTLS SAS fingerprint matching.
+                </p>
+              </div>
+            </article>
+
+            <article
+              className="sb-tilt-card sb-module-card"
+              onPointerMove={(e) => handleTiltMove(e, 4.5)}
+              onPointerLeave={handleTiltLeave}
+            >
+              <div className="sb-spotlight-layer" aria-hidden="true" />
+              <div className="sb-module-top">
+                <span className="sb-module-index mono">MODULE 03</span>
+                <span className="sb-module-icon" aria-hidden="true">
+                  <FolderOpen size={20} />
+                </span>
+              </div>
+              <div>
+                <h3 className="sb-module-title">Nested Folders &amp; Disk Stream</h3>
+                <p className="sb-module-desc">
+                  Preserves full folder hierarchies, streams multi-GB transfers
+                  straight to disk or OPFS, and packs instant ZIP bundles.
+                </p>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        {/* Interactive Speed Race Simulator */}
+        <section
+          id="speed-sim"
+          className="sb-section sb-reveal"
+          aria-labelledby="sim-heading"
+        >
+          <div className="sb-section-head">
+            <div>
+              <div className="sb-kicker-line mono">02 / LIVE SPEED RACE</div>
+              <h2 id="sim-heading" className="sb-section-title">
+                Tap a file size to compare transfer times.
+              </h2>
+            </div>
+
             <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                gap: 16,
-                padding: "28px 12px",
-                textAlign: "center",
-              }}
+              className="sb-size-pills"
+              role="group"
+              aria-label="Simulated transfer size"
             >
-              <span className="sb-badge sb-badge-accent mono">
-                Key {roomCode || joinCode}
-              </span>
-              <h2 style={{ margin: 0, fontSize: "1.25rem" }}>
-                {phase === "joining_room" && "Locating security channel..."}
-                {phase === "awaiting_approval" &&
-                  `Waiting for ${connectedPeer?.name || "sender"} to approve...`}
-                {phase === "negotiating" &&
-                  "Opening encrypted direct P2P lanes..."}
-              </h2>
-              <progress
-                className="sb-progress"
-                style={{ maxWidth: 320 }}
-                aria-label="Establishing peer-to-peer connection"
-              />
-              <button
-                type="button"
-                className="sb-btn sb-btn-secondary sb-btn-sm"
-                onClick={handleResetSession}
-              >
-                Cancel
-              </button>
-            </div>
-          )}
-
-          {/* CONNECTED OR DISCONNECTED SESSION VIEW */}
-          {(phase === "connected" || phase === "disconnected") && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-              <div className="sb-session-bar">
-                <div className="sb-peer-summary">
-                  <span
-                    className="sb-status-indicator"
-                    style={{
-                      background:
-                        phase === "connected"
-                          ? "var(--success)"
-                          : "var(--warning)",
-                    }}
-                  />
-                  <div>
-                    <div style={{ fontWeight: 700, fontSize: "1rem" }}>
-                      {phase === "connected"
-                        ? `Connected to ${connectedPeer?.name || "Peer Device"}`
-                        : phaseDetail || "Session Disconnected"}
-                    </div>
-                    <div className="sb-telemetry-row" style={{ marginTop: 4 }}>
-                      <span
-                        className={`sb-badge ${
-                          stats.pathType === "lan"
-                            ? "sb-badge-success"
-                            : stats.pathType === "relay"
-                              ? "sb-badge-warning"
-                              : "sb-badge-accent"
-                        }`}
-                      >
-                        <Wifi size={12} />
-                        {pathBadgeLabel}
-                        {stats.rttMs !== null ? ` • ${stats.rttMs}ms` : ""}
-                      </span>
-
-                      <span className="sb-badge sb-badge-neutral mono">
-                        {stats.activeChannels || 2}× Lanes •{" "}
-                        {Math.round(stats.negotiatedChunkSize / 1024)} KB chunks
-                      </span>
-
-                      {stats.sasCode && (
-                        <span
-                          className="sb-badge sb-badge-success mono"
-                          title="Compare this verification code on both devices to confirm zero-MITM E2E encryption"
-                        >
-                          <ShieldCheck size={12} />
-                          E2E {stats.sasCode}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
+              {SIM_SIZES.map((s) => (
                 <button
-                  id="btn-disconnect"
+                  key={s.id}
                   type="button"
-                  className="sb-btn sb-btn-danger sb-btn-sm"
-                  onClick={handleResetSession}
+                  className="sb-size-pill mono"
+                  aria-pressed={simSizeId === s.id}
+                  onClick={() => setSimSizeId(s.id)}
                 >
-                  <Unplug size={14} />
-                  {phase === "connected" ? "Disconnect" : "New Session"}
+                  {s.label}
                 </button>
-              </div>
-
-              {/* Direct-to-disk streaming banner for desktop Chrome/Edge */}
-              {phase === "connected" && directSaveAvailable && (
-                <div className="sb-banner">
-                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    <HardDriveDownload
-                      size={17}
-                      style={{ color: "var(--accent)", flexShrink: 0 }}
-                    />
-                    <span>
-                      {directFolderName ? (
-                        <>
-                          Incoming files &amp; folders stream straight to{" "}
-                          <strong>{directFolderName}</strong> (zero RAM limit).
-                        </>
-                      ) : (
-                        <>
-                          Receiving multi-GB files or folders? Pick a save folder
-                          to stream directly to disk.
-                        </>
-                      )}
-                    </span>
-                  </div>
-                  <button
-                    id="btn-choose-save-folder"
-                    type="button"
-                    className="sb-btn sb-btn-secondary sb-btn-sm"
-                    onClick={() => void handleChooseDirectFolder()}
-                  >
-                    <FolderOpen size={14} />
-                    {directFolderName ? "Change Folder" : "Choose Save Folder"}
-                  </button>
-                </div>
-              )}
-
-              {/* Bidirectional Send Dropzone */}
-              {phase === "connected" && (
-                <div
-                  id="dropzone-connected"
-                  className={`sb-dropzone is-compact ${isDragging ? "is-dragging" : ""}`}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setIsDragging(true);
-                  }}
-                  onDragLeave={() => setIsDragging(false)}
-                  onDrop={(e) => void handleDrop(e)}
-                >
-                  <div>
-                    <p
-                      className="sb-drop-title"
-                      style={{ fontSize: "0.95rem" }}
-                    >
-                      Send files or folders instantly (bidirectional)
-                    </p>
-                    <p className="sb-drop-sub" style={{ marginTop: 2 }}>
-                      Drag &amp; drop here — both devices can send at the same
-                      time
-                    </p>
-                  </div>
-                  <div className="sb-drop-actions">
-                    <button
-                      type="button"
-                      className="sb-btn sb-btn-primary sb-btn-sm"
-                      onClick={() => fileInputRef.current?.click()}
-                    >
-                      <FilePlus2 size={14} />
-                      Send Files
-                    </button>
-                    <button
-                      type="button"
-                      className="sb-btn sb-btn-secondary sb-btn-sm"
-                      onClick={() => folderInputRef.current?.click()}
-                    >
-                      <FolderOpen size={14} />
-                      Send Folder
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Live File Transfers */}
-              <TransferList
-                items={transfers}
-                isPaused={isPaused}
-                isZipping={isZipping}
-                onTogglePause={() => {
-                  const next = !isPaused;
-                  setIsPaused(next);
-                  engineRef.current?.setPaused(next);
-                }}
-                onCancelFile={(id) => engineRef.current?.cancelFile(id)}
-                onDownloadFile={(id) => void handleDownloadFile(id)}
-                onDownloadAllZip={() => void handleDownloadAllZip()}
-              />
-
-              {/* Instant Text / Clipboard Snippet Relay */}
-              <div className="sb-snippets-box">
-                <div
-                  style={{
-                    fontSize: "0.84rem",
-                    fontWeight: 600,
-                    color: "var(--ink-secondary)",
-                  }}
-                >
-                  Instant Text &amp; Link Clipboard
-                </div>
-
-                {phase === "connected" && (
-                  <form
-                    className="sb-snippet-form"
-                    onSubmit={handleSendSnippet}
-                  >
-                    <label htmlFor="input-snippet" className="sr-only">
-                      Send text or link
-                    </label>
-                    <input
-                      id="input-snippet"
-                      type="text"
-                      className="sb-text-input"
-                      placeholder="Paste a link, password, or note to send instantly..."
-                      value={snippetDraft}
-                      onChange={(e) => setSnippetDraft(e.target.value)}
-                    />
-                    <button
-                      id="btn-send-snippet"
-                      type="submit"
-                      className="sb-btn sb-btn-secondary"
-                      disabled={!snippetDraft.trim()}
-                    >
-                      <Send size={14} />
-                      Send
-                    </button>
-                  </form>
-                )}
-
-                {snippets.length > 0 && (
-                  <div className="sb-snippet-list">
-                    {snippets.map((item) => (
-                      <div key={item.id} className="sb-snippet-item">
-                        <div style={{ minWidth: 0 }}>
-                          <div
-                            style={{
-                              fontSize: "0.72rem",
-                              color: "var(--ink-muted)",
-                              marginBottom: 2,
-                            }}
-                          >
-                            {item.sender === "self"
-                              ? "You"
-                              : connectedPeer?.name || "Peer"}
-                          </div>
-                          <div className="sb-snippet-text">{item.text}</div>
-                        </div>
-                        <button
-                          type="button"
-                          className="sb-btn sb-btn-ghost sb-btn-sm"
-                          onClick={() => {
-                            navigator.clipboard
-                              .writeText(item.text)
-                              .then(() => pushToast("Copied text", "success"))
-                              .catch(() => {});
-                          }}
-                        >
-                          <Copy size={13} />
-                          Copy
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Tasteful Partner Strip during live transfer */}
-              <RKFurnitureShowcase
-                variant="mini"
-                onCopyOfferCode={(code) =>
-                  pushToast(`Offer code ${code} copied for RK Furniture & Steel!`, "success")
-                }
-              />
-            </div>
-          )}
-        </section>
-
-        {/* Featured Luxury Partner Banner: RK Furniture & Steel (Shadi Set @ ₹39,000) */}
-        <RKFurnitureShowcase
-          variant="full"
-          onCopyOfferCode={(code) =>
-            pushToast(
-              `Offer code ${code} copied! Mention at RK Furniture & Steel for Shadi Set @ ₹39,000.`,
-              "success"
-            )
-          }
-        />
-
-        {/* Scroll-Driven 3-Step Interactive Journey */}
-        <section
-          id="how-it-works"
-          className="sb-section sb-reveal"
-          aria-labelledby="how-heading"
-        >
-          <div className="sb-section-head">
-            <div>
-              <div className="sb-section-kicker">3-Step Pairing</div>
-              <h2 id="how-heading" className="sb-section-title">
-                Engineered for zero-friction transfers anywhere.
-              </h2>
+              ))}
             </div>
           </div>
 
-          <div className="sb-steps-grid">
-            <article
-              className="sb-step-card sb-spotlight-surface"
-              onPointerMove={updatePointerSpotlight}
-            >
-              <div className="sb-spotlight-layer" aria-hidden="true" />
-              <div className="sb-step-num mono">01</div>
-              <h3 className="sb-step-title">Drop Files or Entire Folders</h3>
-              <p className="sb-step-desc">
-                Select APKs, 4K videos, ZIPs, or full project folders. Recursive
-                directory traversal preserves every subfolder path automatically.
-              </p>
-            </article>
+          <div
+            className="sb-tilt-card sb-race-deck"
+            onPointerMove={(e) => handleTiltMove(e, 1.8)}
+            onPointerLeave={handleTiltLeave}
+          >
+            <div className="sb-spotlight-layer" aria-hidden="true" />
 
-            <article
-              className="sb-step-card sb-spotlight-surface"
-              onPointerMove={updatePointerSpotlight}
-            >
-              <div className="sb-spotlight-layer" aria-hidden="true" />
-              <div className="sb-step-num mono">02</div>
-              <h3 className="sb-step-title">Share Your 4-Digit Key</h3>
-              <p className="sb-step-desc">
-                Read out the 4-digit key or scan the instant QR code. Your
-                device prompts for approval before opening the encrypted tunnel.
-              </p>
-            </article>
-
-            <article
-              className="sb-step-card sb-spotlight-surface"
-              onPointerMove={updatePointerSpotlight}
-            >
-              <div className="sb-spotlight-layer" aria-hidden="true" />
-              <div className="sb-step-num mono">03</div>
-              <h3 className="sb-step-title">Stream at Full Line Speed</h3>
-              <p className="sb-step-desc">
-                Zero-copy binary frames flow across parallel WebRTC lanes with
-                CRC-32 integrity checks and direct-to-disk streaming.
-              </p>
-            </article>
-          </div>
-        </section>
-
-        {/* Scroll-Driven Speed Benchmark Comparison */}
-        <section
-          id="speed-compare"
-          className="sb-section sb-reveal"
-          aria-labelledby="speed-heading"
-        >
-          <div className="sb-section-head">
-            <div>
-              <div className="sb-section-kicker">Throughput Architecture</div>
-              <h2 id="speed-heading" className="sb-section-title">
-                Why direct P2P finishes twice as fast as cloud links.
-              </h2>
-            </div>
-            <span className="sb-badge sb-badge-accent mono">
-              <Gauge size={13} />
-              Zero Cloud Upload Wait
-            </span>
-          </div>
-
-          <div className="sb-bench-card">
-            <div className="sb-bench-row">
-              <div className="sb-bench-meta">
-                <span>SwiftBeam Direct LAN (Same Wi-Fi)</span>
-                <span className="mono" style={{ color: "var(--success)" }}>
-                  50 – 100+ MB/s • Instant Start
-                </span>
+            <div className="sb-race-lanes">
+              <div className="sb-race-row">
+                <div className="sb-race-meta">
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <Zap size={15} style={{ color: "var(--accent)" }} />
+                    SwiftBeam Direct LAN (Same Wi-Fi)
+                  </span>
+                  <span className="mono" style={{ color: "var(--accent)" }}>
+                    {simSpec.label} in ~{simSpec.lanTime} • 90 MB/s
+                  </span>
+                </div>
+                <div className="sb-race-track">
+                  <div
+                    className="sb-race-fill is-emerald"
+                    style={{ width: `${simSpec.lanPct}%` }}
+                  />
+                </div>
               </div>
-              <div className="sb-bench-track">
-                <div
-                  className="sb-bench-fill is-success"
-                  style={{ width: "96%" }}
-                />
-              </div>
-            </div>
 
-            <div className="sb-bench-row">
-              <div className="sb-bench-meta">
-                <span>SwiftBeam Direct WAN (Anywhere Online)</span>
-                <span className="mono" style={{ color: "var(--accent)" }}>
-                  1× Hop Direct Stream • No Size Limit
-                </span>
+              <div className="sb-race-row">
+                <div className="sb-race-meta">
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <Gauge size={15} style={{ color: "var(--amber)" }} />
+                    SwiftBeam Direct WAN (Anywhere Worldwide)
+                  </span>
+                  <span className="mono" style={{ color: "var(--amber)" }}>
+                    {simSpec.label} in ~{simSpec.wanTime} • Direct 1× Hop
+                  </span>
+                </div>
+                <div className="sb-race-track">
+                  <div
+                    className="sb-race-fill is-amber"
+                    style={{ width: `${simSpec.wanPct}%` }}
+                  />
+                </div>
               </div>
-              <div className="sb-bench-track">
-                <div
-                  className="sb-bench-fill is-accent"
-                  style={{ width: "78%" }}
-                />
-              </div>
-            </div>
 
-            <div className="sb-bench-row">
-              <div className="sb-bench-meta">
-                <span style={{ color: "var(--ink-secondary)" }}>
-                  Traditional Cloud Sites (Upload → Wait → Download)
-                </span>
-                <span className="mono" style={{ color: "var(--ink-muted)" }}>
-                  2× Total Time • Storage Caps
-                </span>
-              </div>
-              <div className="sb-bench-track">
-                <div
-                  className="sb-bench-fill is-muted"
-                  style={{ width: "36%" }}
-                />
+              <div className="sb-race-row">
+                <div className="sb-race-meta">
+                  <span style={{ color: "var(--ink-secondary)" }}>
+                    Traditional Cloud Sites (Upload → Wait → Download)
+                  </span>
+                  <span className="mono" style={{ color: "var(--ink-muted)" }}>
+                    {simSpec.label} in ~{simSpec.cloudTime} • 2× Latency
+                  </span>
+                </div>
+                <div className="sb-race-track">
+                  <div
+                    className="sb-race-fill is-muted"
+                    style={{ width: `${simSpec.cloudPct}%` }}
+                  />
+                </div>
               </div>
             </div>
           </div>
         </section>
 
-        {/* Native <details> Accordion FAQ (Modern Web Guidance) */}
+        {/* Native <details> FAQ Accordion (Modern Web Guidance) */}
         <section
           id="faq"
           className="sb-section sb-reveal"
@@ -1507,9 +1623,9 @@ export function SwiftBeamApp() {
         >
           <div className="sb-section-head">
             <div>
-              <div className="sb-section-kicker">Questions &amp; Security</div>
+              <div className="sb-kicker-line mono">03 / SECURITY &amp; FAQ</div>
               <h2 id="faq-heading" className="sb-section-title">
-                Built for speed, privacy, and everyday reliability.
+                Zero servers. Zero limits.
               </h2>
             </div>
           </div>
@@ -1526,27 +1642,14 @@ export function SwiftBeamApp() {
       </main>
 
       <footer className="sb-footer">
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-          <KeyRound size={14} style={{ color: "var(--accent)" }} />
-          SwiftBeam transfers files directly browser-to-browser. Zero server
-          storage.
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+          <Zap size={14} style={{ color: "var(--accent)" }} />
+          SwiftBeam — Direct Browser-to-Browser WebRTC Transfer
         </span>
-        <span>
-          Featured Partner:{" "}
-          <a
-            href="#rk-furniture-partner"
-            style={{
-              color: "var(--ink)",
-              fontWeight: 600,
-              textDecoration: "none",
-            }}
-          >
-            RK Furniture &amp; Steel — Shadi Set @ ₹39,000
-          </a>
-        </span>
+        <span className="mono">DTLS E2E • ZERO CLOUD STORAGE</span>
       </footer>
 
-      {/* Native <dialog> Modal for Sender Connection Approval (Modern Web Guidance) */}
+      {/* Native <dialog> Modal for Sender Approval */}
       <dialog
         ref={approvalDialogRef}
         id="dialog-peer-approval"
@@ -1559,8 +1662,10 @@ export function SwiftBeamApp() {
         </h1>
         <p className="sb-dialog-desc">
           A device entered your 4-digit security key{" "}
-          <strong className="mono">{roomCode}</strong>. Confirm that you trust
-          this device before opening the direct tunnel.
+          <strong className="mono" style={{ color: "var(--accent)" }}>
+            {roomCode}
+          </strong>
+          . Confirm that you trust this device before opening the tunnel.
         </p>
 
         {pendingPeer && (
@@ -1604,7 +1709,7 @@ export function SwiftBeamApp() {
         </form>
       </dialog>
 
-      {/* Accessible Toast Notification Region */}
+      {/* Accessible Toast Region */}
       <div
         className="sb-toast-region"
         role="region"
