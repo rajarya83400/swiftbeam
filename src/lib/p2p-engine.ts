@@ -620,7 +620,7 @@ export class SwiftBeamEngine {
 
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      await this.waitForIceGathering(pc, 1100);
+      await this.waitForIceGathering(pc, 1800);
 
       const finalAnswer = pc.localDescription || answer;
       await this.serverlessChannel?.send({
@@ -633,6 +633,7 @@ export class SwiftBeamEngine {
         },
       });
       this.initialSdpSent = true;
+      void this.flushLocalIce();
       return;
     }
 
@@ -669,7 +670,7 @@ export class SwiftBeamEngine {
       await this.createPeerConnection();
       const pc = this.pc!;
 
-      // Create ordered control channel + 4 parallel binary striped data channels
+      // Create ordered control channel + 2 parallel binary striped data channels
       const ctrl = pc.createDataChannel("control", { ordered: true });
       this.attachControlChannel(ctrl);
 
@@ -681,7 +682,7 @@ export class SwiftBeamEngine {
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await this.waitForIceGathering(pc, 1100);
+      await this.waitForIceGathering(pc, 1800);
       const finalOffer = pc.localDescription || offer;
 
       if (this.transport === "serverless-wss") {
@@ -695,6 +696,7 @@ export class SwiftBeamEngine {
           },
         });
         this.initialSdpSent = true;
+        void this.flushLocalIce();
         return;
       }
 
@@ -720,6 +722,7 @@ export class SwiftBeamEngine {
         );
       }
       this.initialSdpSent = true;
+      void this.flushLocalIce();
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Failed to approve peer";
@@ -776,16 +779,16 @@ export class SwiftBeamEngine {
     const iceServers = await this.getIceServers();
     const pc = new RTCPeerConnection({
       iceServers,
-      iceCandidatePoolSize: 6,
+      iceCandidatePoolSize: 8,
       bundlePolicy: "max-bundle",
     });
     this.pc = pc;
     this.remoteDescSet = false;
     this.initialSdpSent = false;
-    this.queuedRemoteIce = [];
 
+    // Never drop any ICE candidate; buffer all and flush once initial SDP is sent
     pc.onicecandidate = (event) => {
-      if (event.candidate && this.initialSdpSent) {
+      if (event.candidate) {
         this.queueLocalIceCandidate(event.candidate.toJSON());
       }
     };
@@ -970,7 +973,13 @@ export class SwiftBeamEngine {
   }
 
   private async flushLocalIce(): Promise<void> {
-    if (this.pendingLocalIce.length === 0 || this.signalingCleaned) return;
+    if (
+      !this.initialSdpSent ||
+      this.pendingLocalIce.length === 0 ||
+      this.signalingCleaned
+    ) {
+      return;
+    }
 
     if (this.transport === "serverless-wss") {
       if (!this.serverlessChannel || !this.remoteClientId) return;
@@ -1117,6 +1126,7 @@ export class SwiftBeamEngine {
             }),
           });
           this.initialSdpSent = true;
+          void this.flushLocalIce();
         }
       }
 
@@ -1154,7 +1164,7 @@ export class SwiftBeamEngine {
       const ch = this.serverlessChannel;
       setTimeout(() => {
         ch?.close();
-      }, 3000);
+      }, 8000);
       return;
     }
 
