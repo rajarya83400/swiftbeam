@@ -4,14 +4,16 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link";
 import QRCode from "qrcode";
 import {
-  AlertTriangle,
   ArrowRight,
+  Award,
   Check,
   Copy,
   FilePlus2,
   FolderInput,
   FolderOpen,
+  Gauge,
   HardDriveDownload,
+  KeyRound,
   Laptop,
   Link2,
   Lock,
@@ -30,6 +32,7 @@ import {
   Zap,
 } from "lucide-react";
 import { KeyInput } from "@/components/KeyInput";
+import { RKFurnitureShowcase } from "@/components/RKFurnitureShowcase";
 import { TransferList } from "@/components/TransferList";
 import { detectDeviceInfo, formatBytes } from "@/lib/device";
 import {
@@ -45,7 +48,6 @@ import { SwiftBeamEngine, type EnginePhase } from "@/lib/p2p-engine";
 import type {
   ConnectionStats,
   PeerDeviceInfo,
-  StorageMode,
   TextSnippetMessage,
   TransferItemState,
 } from "@/lib/types";
@@ -58,11 +60,31 @@ interface ToastItem {
 
 type ThemeMode = "system" | "light" | "dark";
 
+const FAQ_ITEMS = [
+  {
+    q: "How does 4-digit security key pairing stay safe?",
+    a: "Every 4-digit key is cryptographically random, expires automatically in 5 minutes, and is protected by a Sender Approval Gate modal. Even if someone guesses a code, zero bytes transfer unless you click Accept & Connect. Once connected, WebRTC enforces DTLS encryption and displays a matching E2E SAS verification code on both screens.",
+  },
+  {
+    q: "Can I transfer complete folders and multi-GB files?",
+    a: "Yes. Drag and drop any folder (or use Select Folder) to preserve the full nested directory hierarchy. Desktop Chrome/Edge users can pick a destination folder to stream gigabytes directly to disk with flat RAM usage. Mobile, Safari, and Firefox users get OPFS disk buffering plus 1-click ZIP bundle downloads.",
+  },
+  {
+    q: "Why is SwiftBeam faster than traditional file sharing sites?",
+    a: "Traditional sites force you to upload 100% of your file to a cloud server before the receiver can even start downloading (2x time). SwiftBeam streams directly device-to-device over 2 parallel WebRTC data lanes — hitting 50–100+ MB/s on local Wi-Fi and full fiber/5G speed over the internet.",
+  },
+  {
+    q: "Are my files ever stored on a server?",
+    a: "Never. Your files move directly between the two paired browsers over an encrypted peer-to-peer tunnel. Only tiny encrypted handshake packets are exchanged for 1 second during pairing.",
+  },
+];
+
 export function SwiftBeamApp() {
   const [mode, setMode] = useState<"send" | "receive">("send");
   const [phase, setPhase] = useState<EnginePhase>("idle");
   const [phaseDetail, setPhaseDetail] = useState<string>("");
   const [theme, setTheme] = useState<ThemeMode>("system");
+  const [headerScrolled, setHeaderScrolled] = useState<boolean>(false);
 
   const [myDevice, setMyDevice] = useState<PeerDeviceInfo>({
     name: "This Device",
@@ -83,7 +105,9 @@ export function SwiftBeamApp() {
 
   // Receiver state
   const [joinCode, setJoinCode] = useState<string>("");
-  const [connectedPeer, setConnectedPeer] = useState<PeerDeviceInfo | null>(null);
+  const [connectedPeer, setConnectedPeer] = useState<PeerDeviceInfo | null>(
+    null
+  );
 
   // Connected session state
   const [transfers, setTransfers] = useState<TransferItemState[]>([]);
@@ -96,43 +120,43 @@ export function SwiftBeamApp() {
     localCandidateType: null,
     remoteCandidateType: null,
     activeChannels: 0,
-    negotiatedChunkSize: 65536,
+    negotiatedChunkSize: 61440,
     sasCode: null,
   });
   const [directFolderName, setDirectFolderName] = useState<string | null>(null);
-  const [directSaveAvailable, setDirectSaveAvailable] = useState<boolean>(false);
+  const [directSaveAvailable, setDirectSaveAvailable] =
+    useState<boolean>(false);
 
   // Text snippets
   const [snippets, setSnippets] = useState<TextSnippetMessage[]>([]);
   const [snippetDraft, setSnippetDraft] = useState<string>("");
 
-  // Infra info & feedback
+  // UI feedback
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [copiedKey, setCopiedKey] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [liveAnnouncement, setLiveAnnouncement] = useState<string>("");
-  const [infraInfo, setInfraInfo] = useState<{
-    storageMode: StorageMode;
-    turnConfigured: boolean;
-    isVercel: boolean;
-  } | null>(null);
-  const [dismissedInfraNote, setDismissedInfraNote] = useState<boolean>(false);
 
   const engineRef = useRef<SwiftBeamEngine | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const approvalDialogRef = useRef<HTMLDialogElement | null>(null);
+  const scrollRibbonRef = useRef<HTMLDivElement | null>(null);
+  const workspaceCardRef = useRef<HTMLElement | null>(null);
 
   const announce = useCallback((message: string) => {
     setLiveAnnouncement(message);
     if (
       typeof document !== "undefined" &&
       "ariaNotify" in document &&
-      typeof (document as Document & { ariaNotify?: (msg: string) => void }).ariaNotify === "function"
+      typeof (document as Document & { ariaNotify?: (msg: string) => void })
+        .ariaNotify === "function"
     ) {
       try {
-        (document as Document & { ariaNotify: (msg: string) => void }).ariaNotify(message);
+        (document as Document & { ariaNotify: (msg: string) => void }).ariaNotify(
+          message
+        );
       } catch {
         // Fallback live region already updated
       }
@@ -150,6 +174,73 @@ export function SwiftBeamApp() {
     },
     [announce]
   );
+
+  // Pointer-reactive spotlight helper (zero React re-renders)
+  const updatePointerSpotlight = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      const target = e.currentTarget;
+      const rect = target.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const x = ((e.clientX - rect.left) / rect.width) * 100;
+      const y = ((e.clientY - rect.top) / rect.height) * 100;
+      target.style.setProperty("--mouse-x", `${x.toFixed(1)}%`);
+      target.style.setProperty("--mouse-y", `${y.toFixed(1)}%`);
+    },
+    []
+  );
+
+  // Scroll header elevation + progressive fallbacks for scroll-driven animations
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const supportsScrollTimeline =
+      typeof CSS !== "undefined" &&
+      CSS.supports("animation-timeline", "scroll()");
+
+    const handleScroll = () => {
+      setHeaderScrolled(window.scrollY > 16);
+      if (!supportsScrollTimeline && scrollRibbonRef.current) {
+        const scrollable =
+          document.documentElement.scrollHeight - window.innerHeight;
+        const pct = scrollable > 0 ? Math.min(1, window.scrollY / scrollable) : 0;
+        scrollRibbonRef.current.style.transform = `scaleX(${pct})`;
+      }
+    };
+
+    handleScroll();
+    window.addEventListener("scroll", handleScroll, { passive: true });
+
+    // IntersectionObserver fallback when native view() timeline isn't supported
+    const supportsViewTimeline =
+      typeof CSS !== "undefined" &&
+      CSS.supports("(animation-timeline: view()) and (animation-range: entry)");
+    const prefersMotion = window.matchMedia(
+      "(prefers-reduced-motion: no-preference)"
+    ).matches;
+
+    let observer: IntersectionObserver | null = null;
+    if (!supportsViewTimeline && prefersMotion) {
+      const targets = document.querySelectorAll(".sb-reveal");
+      targets.forEach((el) => el.classList.add("sb-reveal-fallback"));
+      observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              entry.target.classList.add("is-visible");
+              observer?.unobserve(entry.target);
+            }
+          }
+        },
+        { threshold: 0.12 }
+      );
+      targets.forEach((el) => observer?.observe(el));
+    }
+
+    return () => {
+      window.removeEventListener("scroll", handleScroll);
+      observer?.disconnect();
+    };
+  }, []);
 
   // Initialize device info, direct disk capability, URL ?key= prefill, and engine
   useEffect(() => {
@@ -209,17 +300,7 @@ export function SwiftBeamApp() {
     });
 
     engineRef.current = engine;
-    engine
-      .fetchIceConfig()
-      .then((cfg) => {
-        if (!active) return;
-        setInfraInfo({
-          storageMode: cfg.storageMode,
-          turnConfigured: cfg.turnConfigured,
-          isVercel: cfg.isVercel,
-        });
-      })
-      .catch(() => {});
+    engine.fetchIceConfig().catch(() => {});
 
     return () => {
       active = false;
@@ -253,7 +334,10 @@ export function SwiftBeamApp() {
 
   // Countdown timer for 4-digit security key
   useEffect(() => {
-    if (!roomExpiresAt || (phase !== "waiting_for_peer" && phase !== "approval_needed")) {
+    if (
+      !roomExpiresAt ||
+      (phase !== "waiting_for_peer" && phase !== "approval_needed")
+    ) {
       return;
     }
     const update = () => {
@@ -276,9 +360,9 @@ export function SwiftBeamApp() {
     let cancelled = false;
     const shareUrl = `${window.location.origin}/?key=${roomCode}`;
     QRCode.toDataURL(shareUrl, {
-      width: 272,
+      width: 280,
       margin: 1,
-      color: { dark: "#13161c", light: "#ffffff" },
+      color: { dark: "#101319", light: "#ffffff" },
     })
       .then((url) => {
         if (!cancelled) setQrDataUrl(url);
@@ -307,7 +391,11 @@ export function SwiftBeamApp() {
   const addFilesToQueueOrStage = useCallback(
     (incoming: StagedFile[]) => {
       if (incoming.length === 0) return;
-      if (phase === "connected" || phase === "waiting_for_peer" || phase === "negotiating") {
+      if (
+        phase === "connected" ||
+        phase === "waiting_for_peer" ||
+        phase === "negotiating"
+      ) {
         engineRef.current?.queueFilesToSend(incoming);
         pushToast(
           `Queued ${incoming.length} ${incoming.length === 1 ? "file" : "files"} for instant P2P transfer`,
@@ -371,10 +459,7 @@ export function SwiftBeamApp() {
       const handle = await win.showDirectoryPicker({ mode: "readwrite" });
       engineRef.current?.setDirectDirectoryHandle(handle);
       setDirectFolderName(handle.name);
-      pushToast(
-        `Direct disk streaming enabled → "${handle.name}"`,
-        "success"
-      );
+      pushToast(`Direct disk streaming enabled → "${handle.name}"`, "success");
     } catch {
       // User cancelled picker
     }
@@ -474,6 +559,13 @@ export function SwiftBeamApp() {
 
   return (
     <div className="sb-page">
+      {/* Scroll Progress Indicator (Modern Web Guidance: animation-timeline: scroll()) */}
+      <div
+        ref={scrollRibbonRef}
+        className="sb-scroll-progress"
+        aria-hidden="true"
+      />
+
       {/* Hidden native inputs for multi-file and nested folder selection */}
       <input
         ref={fileInputRef}
@@ -505,47 +597,69 @@ export function SwiftBeamApp() {
         {liveAnnouncement}
       </div>
 
-      {/* Header */}
-      <header className="sb-header">
-        <Link
-          href="/"
-          className="sb-brand"
-          onClick={(e) => {
-            if (isSessionActive) {
-              e.preventDefault();
-            }
-          }}
-        >
-          <span className="sb-logo" aria-hidden="true">
-            <Zap size={18} strokeWidth={2.4} />
-          </span>
-          <span className="sb-brand-name">SwiftBeam</span>
-        </Link>
-
-        <div className="sb-header-actions">
-          <div className="sb-device-chip" title="Your visible device identity">
-            {myDevice.isMobile ? <Smartphone size={14} /> : <Laptop size={14} />}
-            <span>{effectiveDevice.name}</span>
-          </div>
-
-          <button
-            id="btn-theme-toggle"
-            type="button"
-            className="sb-icon-btn"
-            onClick={cycleTheme}
-            aria-label={`Color theme: ${theme}. Click to switch.`}
-            title={`Theme: ${theme}`}
+      {/* Sticky Glass Architectural Header */}
+      <div className={`sb-header-wrap ${headerScrolled ? "is-scrolled" : ""}`}>
+        <header className="sb-header">
+          <Link
+            href="/"
+            className="sb-brand"
+            onClick={(e) => {
+              if (isSessionActive) {
+                e.preventDefault();
+              }
+            }}
           >
-            {theme === "dark" ? (
-              <Moon size={16} />
-            ) : theme === "light" ? (
-              <Sun size={16} />
-            ) : (
-              <Monitor size={16} />
-            )}
-          </button>
-        </div>
-      </header>
+            <span className="sb-logo" aria-hidden="true">
+              <Zap size={18} strokeWidth={2.4} />
+            </span>
+            <span className="sb-brand-name">SwiftBeam</span>
+          </Link>
+
+          <nav className="sb-header-nav" aria-label="Page sections">
+            <a href="#how-it-works" className="sb-nav-link">
+              How It Works
+            </a>
+            <a href="#speed-compare" className="sb-nav-link">
+              Speed
+            </a>
+            <a href="#faq" className="sb-nav-link">
+              FAQ
+            </a>
+            <a href="#rk-furniture-partner" className="sb-nav-partner">
+              <Award size={13} />
+              RK Furniture • ₹39,000
+            </a>
+          </nav>
+
+          <div className="sb-header-actions">
+            <div className="sb-device-chip" title="Your visible device identity">
+              {myDevice.isMobile ? (
+                <Smartphone size={14} />
+              ) : (
+                <Laptop size={14} />
+              )}
+              <span>{effectiveDevice.name}</span>
+            </div>
+
+            <button
+              id="btn-theme-toggle"
+              type="button"
+              className="sb-icon-btn"
+              onClick={cycleTheme}
+              aria-label={`Color theme: ${theme}. Click to switch.`}
+              title={`Theme: ${theme}`}
+            >
+              {theme === "dark" ? (
+                <Moon size={16} />
+              ) : theme === "light" ? (
+                <Sun size={16} />
+              ) : (
+                <Monitor size={16} />
+              )}
+            </button>
+          </div>
+        </header>
+      </div>
 
       {/* Main Content */}
       <main className="sb-main">
@@ -553,42 +667,46 @@ export function SwiftBeamApp() {
           <section className="sb-hero">
             <h1>Direct file &amp; folder transfer with a 4-digit key.</h1>
             <p>
-              Pair any two devices worldwide in seconds. Files stream directly
-              peer-to-peer over 4 parallel encrypted WebRTC lanes — zero cloud
-              upload wait, zero file size limits.
+              Pair any two devices worldwide in seconds. Files and nested
+              folders stream straight device-to-device over encrypted WebRTC
+              lanes — zero cloud upload wait, zero file size limits.
             </p>
+            <div className="sb-hero-metrics mono">
+              <span className="sb-hero-metric">
+                <Zap size={13} style={{ color: "var(--accent)" }} />
+                Instant P2P Start
+              </span>
+              <span className="sb-hero-metric">
+                <Lock size={13} style={{ color: "var(--success)" }} />
+                DTLS Encrypted + Approval Gate
+              </span>
+              <span className="sb-hero-metric">
+                <FolderOpen size={13} style={{ color: "var(--accent)" }} />
+                Full Folders &amp; Multi-GB Disk Stream
+              </span>
+            </div>
           </section>
         ) : null}
 
-        {/* Production Redis advisory only if deployed on Vercel without Redis env vars */}
-        {infraInfo?.isVercel &&
-          infraInfo.storageMode === "memory" &&
-          !dismissedInfraNote && (
-            <div className="sb-banner sb-banner-warning" role="note">
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <AlertTriangle size={16} style={{ flexShrink: 0 }} />
-                <span>
-                  Running in serverless memory mode. Connect free{" "}
-                  <strong>Upstash Redis</strong> in Vercel Marketplace for
-                  100% multi-region 4-digit key reliability.
-                </span>
-              </div>
-              <button
-                type="button"
-                className="sb-btn sb-btn-ghost sb-btn-sm"
-                onClick={() => setDismissedInfraNote(true)}
-              >
-                Dismiss
-              </button>
-            </div>
-          )}
+        {/* Primary Interactive Workspace Card (Pointer-Reactive Spotlight) */}
+        <section
+          ref={workspaceCardRef}
+          className="sb-card sb-spotlight-surface"
+          aria-label="File transfer workspace"
+          onPointerMove={updatePointerSpotlight}
+        >
+          <div className="sb-spotlight-layer" aria-hidden="true" />
 
-        {/* Primary Workspace Card */}
-        <section className="sb-card" aria-label="File transfer workspace">
           {/* IDLE / ERROR STATE: Send or Receive Tabs */}
           {(phase === "idle" || phase === "error") && (
             <>
-              <div className="sb-tabs" role="tablist" aria-label="Transfer mode">
+              <div
+                className="sb-tabs"
+                role="tablist"
+                aria-label="Transfer mode"
+                data-active={mode}
+              >
+                <div className="sb-tabs-indicator" aria-hidden="true" />
                 <button
                   id="tab-send"
                   type="button"
@@ -635,7 +753,9 @@ export function SwiftBeamApp() {
               )}
 
               {mode === "send" ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                <div
+                  style={{ display: "flex", flexDirection: "column", gap: 18 }}
+                >
                   <div
                     id="dropzone-send"
                     className={`sb-dropzone ${isDragging ? "is-dragging" : ""}`}
@@ -647,15 +767,15 @@ export function SwiftBeamApp() {
                     onDrop={(e) => void handleDrop(e)}
                   >
                     <div className="sb-drop-icon" aria-hidden="true">
-                      <FolderInput size={22} />
+                      <FolderInput size={24} />
                     </div>
                     <div>
                       <p className="sb-drop-title">
                         Drop any files or full folders here
                       </p>
                       <p className="sb-drop-sub">
-                        Videos, APKs, archives, codebases — nested folder trees
-                        preserved automatically
+                        Videos, APKs, archives, photos, codebases — complete
+                        folder structure preserved automatically
                       </p>
                     </div>
                     <div className="sb-drop-actions">
@@ -733,9 +853,13 @@ export function SwiftBeamApp() {
                         {stagedFiles.length > 60 && (
                           <li
                             className="sb-staged-item"
-                            style={{ justifyContent: "center", color: "var(--ink-muted)" }}
+                            style={{
+                              justifyContent: "center",
+                              color: "var(--ink-muted)",
+                            }}
                           >
-                            + {stagedFiles.length - 60} more files in selected folders
+                            + {stagedFiles.length - 60} more files in selected
+                            folders
                           </li>
                         )}
                       </ul>
@@ -750,7 +874,9 @@ export function SwiftBeamApp() {
                         checked={requireApproval}
                         onChange={(e) => setRequireApproval(e.target.checked)}
                       />
-                      <span>Require my approval before pairing (recommended)</span>
+                      <span>
+                        Require my approval before pairing (recommended)
+                      </span>
                     </label>
 
                     <button
@@ -767,17 +893,24 @@ export function SwiftBeamApp() {
               ) : (
                 <div className="sb-receive-panel">
                   <div>
-                    <h2 style={{ margin: 0, fontSize: "1.15rem", fontWeight: 700 }}>
+                    <h2
+                      style={{
+                        margin: 0,
+                        fontSize: "1.25rem",
+                        fontWeight: 700,
+                      }}
+                    >
                       Enter the 4-digit security key
                     </h2>
                     <p
                       style={{
                         margin: "6px 0 0",
-                        fontSize: "0.88rem",
+                        fontSize: "0.89rem",
                         color: "var(--ink-secondary)",
                       }}
                     >
-                      Ask the sender for their 4-digit code to open a direct encrypted link.
+                      Type the sender&apos;s 4-digit key to establish an
+                      encrypted peer-to-peer link.
                     </p>
                   </div>
 
@@ -827,13 +960,18 @@ export function SwiftBeamApp() {
                 <div className="sb-peer-summary">
                   <Radio size={18} style={{ color: "var(--accent)" }} />
                   <div>
-                    <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>
+                    <div style={{ fontWeight: 700, fontSize: "1rem" }}>
                       {phase === "creating_room"
                         ? "Generating 4-digit security key..."
                         : "Share this 4-digit key with the receiver"}
                     </div>
-                    <div style={{ fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
-                      Direct transfer starts immediately once the other device connects.
+                    <div
+                      style={{
+                        fontSize: "0.82rem",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      Direct encrypted transfer starts immediately once paired.
                     </div>
                   </div>
                 </div>
@@ -915,11 +1053,27 @@ export function SwiftBeamApp() {
               )}
 
               {transfers.length > 0 && (
-                <div style={{ fontSize: "0.84rem", color: "var(--ink-secondary)" }} className="mono">
-                  {transfers.length} {transfers.length === 1 ? "file" : "files"} queued (
-                  {formatBytes(transfers.reduce((a, b) => a + b.size, 0))}) — will auto-send upon pairing.
+                <div
+                  style={{
+                    fontSize: "0.84rem",
+                    color: "var(--ink-secondary)",
+                  }}
+                  className="mono"
+                >
+                  {transfers.length}{" "}
+                  {transfers.length === 1 ? "file" : "files"} queued (
+                  {formatBytes(transfers.reduce((a, b) => a + b.size, 0))}) —
+                  will auto-send upon pairing.
                 </div>
               )}
+
+              {/* Subtle Sponsored Partner Strip while waiting */}
+              <RKFurnitureShowcase
+                variant="mini"
+                onCopyOfferCode={(code) =>
+                  pushToast(`Offer code ${code} copied for RK Furniture & Steel!`, "success")
+                }
+              />
             </div>
           )}
 
@@ -940,12 +1094,12 @@ export function SwiftBeamApp() {
               <span className="sb-badge sb-badge-accent mono">
                 Key {roomCode || joinCode}
               </span>
-              <h2 style={{ margin: 0, fontSize: "1.2rem" }}>
+              <h2 style={{ margin: 0, fontSize: "1.25rem" }}>
                 {phase === "joining_room" && "Locating security channel..."}
                 {phase === "awaiting_approval" &&
                   `Waiting for ${connectedPeer?.name || "sender"} to approve...`}
                 {phase === "negotiating" &&
-                  "Opening 4 parallel encrypted P2P lanes..."}
+                  "Opening encrypted direct P2P lanes..."}
               </h2>
               <progress
                 className="sb-progress"
@@ -971,11 +1125,13 @@ export function SwiftBeamApp() {
                     className="sb-status-indicator"
                     style={{
                       background:
-                        phase === "connected" ? "var(--success)" : "var(--warning)",
+                        phase === "connected"
+                          ? "var(--success)"
+                          : "var(--warning)",
                     }}
                   />
                   <div>
-                    <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>
+                    <div style={{ fontWeight: 700, fontSize: "1rem" }}>
                       {phase === "connected"
                         ? `Connected to ${connectedPeer?.name || "Peer Device"}`
                         : phaseDetail || "Session Disconnected"}
@@ -1071,11 +1227,15 @@ export function SwiftBeamApp() {
                   onDrop={(e) => void handleDrop(e)}
                 >
                   <div>
-                    <p className="sb-drop-title" style={{ fontSize: "0.94rem" }}>
+                    <p
+                      className="sb-drop-title"
+                      style={{ fontSize: "0.95rem" }}
+                    >
                       Send files or folders instantly (bidirectional)
                     </p>
                     <p className="sb-drop-sub" style={{ marginTop: 2 }}>
-                      Drag &amp; drop here — both devices can send at the same time
+                      Drag &amp; drop here — both devices can send at the same
+                      time
                     </p>
                   </div>
                   <div className="sb-drop-actions">
@@ -1127,7 +1287,10 @@ export function SwiftBeamApp() {
                 </div>
 
                 {phase === "connected" && (
-                  <form className="sb-snippet-form" onSubmit={handleSendSnippet}>
+                  <form
+                    className="sb-snippet-form"
+                    onSubmit={handleSendSnippet}
+                  >
                     <label htmlFor="input-snippet" className="sr-only">
                       Send text or link
                     </label>
@@ -1187,48 +1350,200 @@ export function SwiftBeamApp() {
                   </div>
                 )}
               </div>
+
+              {/* Tasteful Partner Strip during live transfer */}
+              <RKFurnitureShowcase
+                variant="mini"
+                onCopyOfferCode={(code) =>
+                  pushToast(`Offer code ${code} copied for RK Furniture & Steel!`, "success")
+                }
+              />
             </div>
           )}
         </section>
 
-        {/* Architecture Highlights Strip */}
-        <section className="sb-specs" aria-label="Performance highlights">
-          <div className="sb-spec-card">
-            <div className="sb-spec-title">
-              <Zap size={16} style={{ color: "var(--accent)" }} />
-              4-Lane Parallel P2P
+        {/* Featured Luxury Partner Banner: RK Furniture & Steel (Shadi Set @ ₹39,000) */}
+        <RKFurnitureShowcase
+          variant="full"
+          onCopyOfferCode={(code) =>
+            pushToast(
+              `Offer code ${code} copied! Mention at RK Furniture & Steel for Shadi Set @ ₹39,000.`,
+              "success"
+            )
+          }
+        />
+
+        {/* Scroll-Driven 3-Step Interactive Journey */}
+        <section
+          id="how-it-works"
+          className="sb-section sb-reveal"
+          aria-labelledby="how-heading"
+        >
+          <div className="sb-section-head">
+            <div>
+              <div className="sb-section-kicker">3-Step Pairing</div>
+              <h2 id="how-heading" className="sb-section-title">
+                Engineered for zero-friction transfers anywhere.
+              </h2>
             </div>
-            <p className="sb-spec-desc">
-              Stripes zero-copy binary frames across 4 WebRTC channels with
-              adaptive SCTP backpressure to saturate Wi-Fi and fiber links.
-            </p>
           </div>
-          <div className="sb-spec-card">
-            <div className="sb-spec-title">
-              <ShieldCheck size={16} style={{ color: "var(--success)" }} />
-              Zero-Trust 4-Digit Key
-            </div>
-            <p className="sb-spec-desc">
-              Rate-limited 5-minute single-use keys, sender approval gate, DTLS
-              encryption, SAS fingerprint, and streaming CRC-32 verification.
-            </p>
+
+          <div className="sb-steps-grid">
+            <article
+              className="sb-step-card sb-spotlight-surface"
+              onPointerMove={updatePointerSpotlight}
+            >
+              <div className="sb-spotlight-layer" aria-hidden="true" />
+              <div className="sb-step-num mono">01</div>
+              <h3 className="sb-step-title">Drop Files or Entire Folders</h3>
+              <p className="sb-step-desc">
+                Select APKs, 4K videos, ZIPs, or full project folders. Recursive
+                directory traversal preserves every subfolder path automatically.
+              </p>
+            </article>
+
+            <article
+              className="sb-step-card sb-spotlight-surface"
+              onPointerMove={updatePointerSpotlight}
+            >
+              <div className="sb-spotlight-layer" aria-hidden="true" />
+              <div className="sb-step-num mono">02</div>
+              <h3 className="sb-step-title">Share Your 4-Digit Key</h3>
+              <p className="sb-step-desc">
+                Read out the 4-digit key or scan the instant QR code. Your
+                device prompts for approval before opening the encrypted tunnel.
+              </p>
+            </article>
+
+            <article
+              className="sb-step-card sb-spotlight-surface"
+              onPointerMove={updatePointerSpotlight}
+            >
+              <div className="sb-spotlight-layer" aria-hidden="true" />
+              <div className="sb-step-num mono">03</div>
+              <h3 className="sb-step-title">Stream at Full Line Speed</h3>
+              <p className="sb-step-desc">
+                Zero-copy binary frames flow across parallel WebRTC lanes with
+                CRC-32 integrity checks and direct-to-disk streaming.
+              </p>
+            </article>
           </div>
-          <div className="sb-spec-card">
-            <div className="sb-spec-title">
-              <FolderOpen size={16} style={{ color: "var(--accent)" }} />
-              Full Folders &amp; Multi-GB
+        </section>
+
+        {/* Scroll-Driven Speed Benchmark Comparison */}
+        <section
+          id="speed-compare"
+          className="sb-section sb-reveal"
+          aria-labelledby="speed-heading"
+        >
+          <div className="sb-section-head">
+            <div>
+              <div className="sb-section-kicker">Throughput Architecture</div>
+              <h2 id="speed-heading" className="sb-section-title">
+                Why direct P2P finishes twice as fast as cloud links.
+              </h2>
             </div>
-            <p className="sb-spec-desc">
-              Preserves nested folders, streams directly to disk or OPFS to
-              prevent RAM crashes, and exports instant multi-file ZIP bundles.
-            </p>
+            <span className="sb-badge sb-badge-accent mono">
+              <Gauge size={13} />
+              Zero Cloud Upload Wait
+            </span>
+          </div>
+
+          <div className="sb-bench-card">
+            <div className="sb-bench-row">
+              <div className="sb-bench-meta">
+                <span>SwiftBeam Direct LAN (Same Wi-Fi)</span>
+                <span className="mono" style={{ color: "var(--success)" }}>
+                  50 – 100+ MB/s • Instant Start
+                </span>
+              </div>
+              <div className="sb-bench-track">
+                <div
+                  className="sb-bench-fill is-success"
+                  style={{ width: "96%" }}
+                />
+              </div>
+            </div>
+
+            <div className="sb-bench-row">
+              <div className="sb-bench-meta">
+                <span>SwiftBeam Direct WAN (Anywhere Online)</span>
+                <span className="mono" style={{ color: "var(--accent)" }}>
+                  1× Hop Direct Stream • No Size Limit
+                </span>
+              </div>
+              <div className="sb-bench-track">
+                <div
+                  className="sb-bench-fill is-accent"
+                  style={{ width: "78%" }}
+                />
+              </div>
+            </div>
+
+            <div className="sb-bench-row">
+              <div className="sb-bench-meta">
+                <span style={{ color: "var(--ink-secondary)" }}>
+                  Traditional Cloud Sites (Upload → Wait → Download)
+                </span>
+                <span className="mono" style={{ color: "var(--ink-muted)" }}>
+                  2× Total Time • Storage Caps
+                </span>
+              </div>
+              <div className="sb-bench-track">
+                <div
+                  className="sb-bench-fill is-muted"
+                  style={{ width: "36%" }}
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Native <details> Accordion FAQ (Modern Web Guidance) */}
+        <section
+          id="faq"
+          className="sb-section sb-reveal"
+          aria-labelledby="faq-heading"
+        >
+          <div className="sb-section-head">
+            <div>
+              <div className="sb-section-kicker">Questions &amp; Security</div>
+              <h2 id="faq-heading" className="sb-section-title">
+                Built for speed, privacy, and everyday reliability.
+              </h2>
+            </div>
+          </div>
+
+          <div className="sb-accordion">
+            {FAQ_ITEMS.map((item) => (
+              <details key={item.q}>
+                <summary>{item.q}</summary>
+                <div className="sb-accordion-body">{item.a}</div>
+              </details>
+            ))}
           </div>
         </section>
       </main>
 
       <footer className="sb-footer">
-        SwiftBeam transfers files directly peer-to-peer between browsers. No
-        file bytes are ever stored on any server.
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <KeyRound size={14} style={{ color: "var(--accent)" }} />
+          SwiftBeam transfers files directly browser-to-browser. Zero server
+          storage.
+        </span>
+        <span>
+          Featured Partner:{" "}
+          <a
+            href="#rk-furniture-partner"
+            style={{
+              color: "var(--ink)",
+              fontWeight: 600,
+              textDecoration: "none",
+            }}
+          >
+            RK Furniture &amp; Steel — Shadi Set @ ₹39,000
+          </a>
+        </span>
       </footer>
 
       {/* Native <dialog> Modal for Sender Connection Approval (Modern Web Guidance) */}
@@ -1259,7 +1574,9 @@ export function SwiftBeamApp() {
               <div style={{ fontWeight: 700, fontSize: "0.95rem" }}>
                 {pendingPeer.name}
               </div>
-              <div style={{ fontSize: "0.8rem", color: "var(--ink-secondary)" }}>
+              <div
+                style={{ fontSize: "0.8rem", color: "var(--ink-secondary)" }}
+              >
                 {pendingPeer.browser} • {pendingPeer.os}
               </div>
             </div>
@@ -1294,11 +1611,7 @@ export function SwiftBeamApp() {
         aria-label="Notifications"
       >
         {toasts.map((toast) => (
-          <div
-            key={toast.id}
-            className="sb-toast"
-            data-tone={toast.tone}
-          >
+          <div key={toast.id} className="sb-toast" data-tone={toast.tone}>
             <span>{toast.message}</span>
             <button
               type="button"
