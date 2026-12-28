@@ -1826,3 +1826,397 @@ dialog.sb-dialog::backdrop {
     max-width: none;
   }
 }
+
+/* ==========================================================================
+   Vintage Old-School Switchboard + Wired Hanging Tungsten Bulb
+   ========================================================================== */
+
+.sb-vintage-rig {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  position: relative;
+}
+
+.sb-switchboard {
+  position: relative;
+  width: 48px;
+  height: 54px;
+  padding: 5px 6px 4px;
+  border-radius: 7px;
+  border: 1.5px solid #9f937d;
+  background: linear-gradient(180deg, #f3ebd9 0%, #dfd3bc 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    inset 0 -2px 4px rgba(82, 68, 46, 0.28),
+    0 4px 12px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  transition: transform 180ms var(--ease-spring), filter 180ms ease;
+}
+
+.sb-switchboard:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.04);
+}
+
+.sb-switchboard:active {
+  transform: scale(0.96);
+}
+
+.sb-screw {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #d6b672, #6f5728);
+}
+
+.sb-screw-tl { top: 4px; left: 4px; }
+.sb-screw-tr { top: 4px; right: 4px; }
+.sb-screw-bl { bottom: 4px; left: 4px; }
+.sb-screw-br { bottom: 4px; right: 4px; }
+
+.sb-switch-well {
+  width: 22px;
+  height: 30px;
+  margin-top: 2px;
+  border-radius: 4px;
+  background: #2c2720;
+  padding: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.7);
+}
+
+.sb-rocker {
+  width: 100%;
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(180deg, #faf4e6 0%, #cfc3ac 50%, #e8dec9 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 4px;
+  transform: perspective(120px) rotateX(20deg);
+  transform-origin: center;
+  box-shadow: 0 3px 4px rgba(0, 0, 0, 0.45);
+  transition: transform 150ms var(--ease-spring), background 150ms ease;
+}
+
+.sb-switchboard.is-on .sb-rocker {
+  transform: perspective(120px) rotateX(-20deg);
+  justify-content: flex-end;
+  padding-top: 0;
+  padding-bottom: 4px;
+  background: linear-gradient(180deg, #e8dec9 0%, #faf4e6 55%, #fff9eb 100%);
+}
+
+.sb-rocker-dot {
+  width: 7px;
+  height: 3px;
+  border-radius: 2px;
+  background: #c9332b;
+  transition: background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.sb-switchboard.is-on .sb-rocker-dot {
+  background: #ff6b2b;
+  box-shadow: 0 0 6px #ff9234;
+}
+
+.sb-switch-tag {
+  font-size: 0.56rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #463a2a;
+  line-height: 1;
+}
+
+.sb-wire-bulb-wrap {
+  width: 60px;
+  height: 46px;
+  margin-left: -2px;
+  color: var(--ink-muted);
+  display: flex;
+  align-items: center;
+  filter: drop-shadow(
+    0 0 calc(var(--bulb-glow, 0) * 14px) rgba(255, 214, 92, 0.85)
+  );
+  transition: filter 90ms linear;
+}
+
+.sb-wire-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+/* Full-screen "Bijli Bhukbhuk" power flicker wash */
+.sb-bijli-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 980;
+  pointer-events: none;
+  mix-blend-mode: screen;
+  transition: opacity 75ms linear;
+}
+
+:root[data-theme="light"] .sb-bijli-overlay {
+  mix-blend-mode: normal;
+}
+
+/* ==========================================================================
+   Lottie Active Transfer Character Stage (Push / Pull)
+   ========================================================================== */
+
+.sb-lottie-stage {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  align-items: center;
+  gap: 18px;
+  padding: 14px 18px;
+  border-radius: var(--radius-lg);
+  background: var(--surface-well);
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+}
+
+.sb-lottie-stage.is-sending {
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.sb-lottie-stage.is-receiving {
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+}
+
+.sb-lottie-canvas-box {
+  width: 220px;
+  height: 112px;
+  display: grid;
+  place-items: center;
+}
+
+.sb-lottie-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sb-lottie-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+
+.sb-lottie-stage.is-receiving .sb-lottie-pill {
+  color: var(--amber);
+}
+
+.sb-lottie-title {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.sb-lottie-sub {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Interactive Preview Strip */
+.sb-preview-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 13px 16px;
+  border-radius: var(--radius-md);
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+}
+
+.sb-preview-btns {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+/* ==========================================================================
+   Transfer Complete Celebrations: Flying Kiss + Top-to-Bottom Swoon Fall!
+   ========================================================================== */
+
+.sb-celebration-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+@keyframes sb-swoon-top-to-bottom {
+  0% {
+    transform: translate(-50%, -260px) rotate(6deg) scale(0.92);
+    opacity: 0;
+  }
+  12% {
+    transform: translate(-50%, 14vh) rotate(0deg) scale(1.06);
+    opacity: 1;
+  }
+  32% {
+    transform: translate(-48%, 18vh) rotate(-10deg) scale(1.04);
+    opacity: 1;
+  }
+  58% {
+    transform: translate(-53%, 52vh) rotate(-22deg) scale(1);
+    opacity: 1;
+  }
+  84% {
+    transform: translate(-47%, 84vh) rotate(-30deg) scale(0.98);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, 112dvh) rotate(-38deg) scale(0.94);
+    opacity: 0;
+  }
+}
+
+.sb-swoon-fall-runner {
+  position: fixed;
+  top: 0;
+  left: 50%;
+  animation: sb-swoon-top-to-bottom 4.6s cubic-bezier(0.28, 0.12, 0.25, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.sb-swoon-lottie-wrap {
+  filter: drop-shadow(0 24px 40px rgba(255, 77, 121, 0.35));
+}
+
+.sb-celebration-banner {
+  pointer-events: auto;
+  position: fixed;
+  top: 84px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 11px 16px;
+  border-radius: var(--radius-full);
+  background: var(--surface-elevated);
+  border: 1px solid rgba(255, 77, 121, 0.45);
+  box-shadow: var(--shadow-lg);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.86rem;
+  color: var(--ink);
+  max-width: calc(100vw - 28px);
+}
+
+@keyframes sb-heart-drift {
+  0% {
+    transform: translateY(-40px) scale(0.6) rotate(-12deg);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.92;
+  }
+  85% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translateY(105dvh) scale(1.25) rotate(24deg);
+    opacity: 0;
+  }
+}
+
+.sb-heart-rain {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+.sb-float-heart {
+  position: absolute;
+  top: 0;
+  color: #ff4d79;
+  font-size: 1.4rem;
+  animation: sb-heart-drift 3.8s linear forwards;
+}
+
+.sb-float-heart.h1 { left: 26%; animation-delay: 0.1s; font-size: 1.7rem; }
+.sb-float-heart.h2 { left: 39%; animation-delay: 0.45s; color: #ff85a2; }
+.sb-float-heart.h3 { left: 52%; animation-delay: 0.2s; font-size: 2rem; }
+.sb-float-heart.h4 { left: 61%; animation-delay: 0.65s; color: #ffa834; }
+.sb-float-heart.h5 { left: 72%; animation-delay: 0.35s; font-size: 1.5rem; }
+.sb-float-heart.h6 { left: 45%; animation-delay: 0.9s; color: #ff4d79; }
+
+@keyframes sb-kiss-pop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -44%) scale(0.86);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+.sb-kiss-card {
+  pointer-events: auto;
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(360px, calc(100vw - 32px));
+  padding: 20px 22px 22px;
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  border: 1px solid rgba(255, 77, 121, 0.42);
+  box-shadow: var(--shadow-lg);
+  text-align: center;
+  animation: sb-kiss-pop 340ms var(--ease-spring) forwards;
+}
+
+.sb-kiss-caption {
+  margin-top: 4px;
+}
+
+@media (max-width: 640px) {
+  .sb-lottie-stage {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    text-align: center;
+  }
+
+  .sb-wire-bulb-wrap {
+    width: 48px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sb-swoon-fall-runner,
+  .sb-float-heart,
+  .sb-kiss-card {
+    animation: none !important;
+  }
+  .sb-swoon-fall-runner {
+    top: 24vh;
+    transform: translateX(-50%);
+  }
+}

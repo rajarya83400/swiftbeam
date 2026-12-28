@@ -17,12 +17,11 @@ import {
   Laptop,
   Link2,
   Lock,
-  Moon,
+  Play,
   Radio,
   Send,
   ShieldCheck,
   Smartphone,
-  Sun,
   Trash2,
   Unplug,
   Upload,
@@ -32,7 +31,14 @@ import {
 } from "lucide-react";
 import { InteractiveBeamCanvas } from "@/components/InteractiveBeamCanvas";
 import { KeyInput } from "@/components/KeyInput";
+import {
+  TransferCelebrationOverlay,
+  TransferLottieBanner,
+  type ActiveTransferMotion,
+  type CelebrationType,
+} from "@/components/TransferLottieStage";
 import { TransferList } from "@/components/TransferList";
+import { VintageLightSwitch } from "@/components/VintageLightSwitch";
 import { detectDeviceInfo, formatBytes } from "@/lib/device";
 import {
   downloadBundleAsZip,
@@ -143,18 +149,21 @@ export function SwiftBeamApp() {
   const [snippets, setSnippets] = useState<TextSnippetMessage[]>([]);
   const [snippetDraft, setSnippetDraft] = useState<string>("");
 
-  // UI feedback
+  // UI feedback & Lottie animation states
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [copiedKey, setCopiedKey] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [liveAnnouncement, setLiveAnnouncement] = useState<string>("");
+  const [previewMotion, setPreviewMotion] = useState<ActiveTransferMotion>(null);
+  const [celebration, setCelebration] = useState<CelebrationType>(null);
 
   const engineRef = useRef<SwiftBeamEngine | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const approvalDialogRef = useRef<HTMLDialogElement | null>(null);
   const scrollRibbonRef = useRef<HTMLDivElement | null>(null);
+  const celebratedIdsRef = useRef<Set<number>>(new Set());
 
   const announce = useCallback((message: string) => {
     setLiveAnnouncement(message);
@@ -304,6 +313,18 @@ export function SwiftBeamApp() {
       },
       onTransfersChange: (items) => {
         setTransfers(items);
+        // Trigger character celebration when a file newly finishes!
+        for (const item of items) {
+          if (
+            item.status === "completed" &&
+            !celebratedIdsRef.current.has(item.id)
+          ) {
+            celebratedIdsRef.current.add(item.id);
+            setCelebration(
+              item.direction === "outgoing" ? "sender-swoon" : "receiver-kiss"
+            );
+          }
+        }
       },
       onStatsChange: (nextStats) => {
         setStats(nextStats);
@@ -409,10 +430,12 @@ export function SwiftBeamApp() {
     [stagedFiles]
   );
 
-  const isTransferringNow = useMemo(
-    () => transfers.some((t) => t.status === "transferring"),
+  const activeTransferItem = useMemo(
+    () => transfers.find((t) => t.status === "transferring") || null,
     [transfers]
   );
+
+  const isTransferringNow = Boolean(activeTransferItem);
 
   const simSpec = useMemo(() => {
     const selected =
@@ -572,6 +595,8 @@ export function SwiftBeamApp() {
     setIsPaused(false);
     setTransfers([]);
     setSnippets([]);
+    setCelebration(null);
+    celebratedIdsRef.current.clear();
   };
 
   const pathBadgeLabel = useMemo(() => {
@@ -681,18 +706,7 @@ export function SwiftBeamApp() {
               <span>{effectiveDevice.name}</span>
             </div>
 
-            <button
-              id="btn-theme-toggle"
-              type="button"
-              className="sb-icon-btn"
-              onClick={() =>
-                setTheme((prev) => (prev === "dark" ? "light" : "dark"))
-              }
-              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-              title={`Theme: ${theme}`}
-            >
-              {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
-            </button>
+            <VintageLightSwitch theme={theme} onThemeChange={setTheme} />
           </div>
         </header>
       </div>
@@ -969,6 +983,85 @@ export function SwiftBeamApp() {
                         <ArrowRight size={17} />
                       </button>
                     </div>
+
+                    {/* Interactive Lottie Animation Preview Bar */}
+                    <div className="sb-preview-strip">
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: "0.72rem",
+                          color: "var(--ink-muted)",
+                          fontWeight: 700,
+                          letterSpacing: "0.06em",
+                        }}
+                      >
+                        LOTTIE MOTION PREVIEW
+                      </span>
+                      <div className="sb-preview-btns">
+                        <button
+                          id="btn-preview-push"
+                          type="button"
+                          className={`sb-btn sb-btn-sm ${
+                            previewMotion === "sending"
+                              ? "sb-btn-primary"
+                              : "sb-btn-secondary"
+                          }`}
+                          onClick={() =>
+                            setPreviewMotion((prev) =>
+                              prev === "sending" ? null : "sending"
+                            )
+                          }
+                        >
+                          <Play size={12} />
+                          Push
+                        </button>
+                        <button
+                          id="btn-preview-pull"
+                          type="button"
+                          className={`sb-btn sb-btn-sm ${
+                            previewMotion === "receiving"
+                              ? "sb-btn-primary"
+                              : "sb-btn-secondary"
+                          }`}
+                          onClick={() =>
+                            setPreviewMotion((prev) =>
+                              prev === "receiving" ? null : "receiving"
+                            )
+                          }
+                        >
+                          <Play size={12} />
+                          Pull
+                        </button>
+                        <button
+                          id="btn-preview-kiss"
+                          type="button"
+                          className="sb-btn sb-btn-secondary sb-btn-sm"
+                          onClick={() => setCelebration("receiver-kiss")}
+                        >
+                          Flying Kiss
+                        </button>
+                        <button
+                          id="btn-preview-swoon"
+                          type="button"
+                          className="sb-btn sb-btn-secondary sb-btn-sm"
+                          onClick={() => setCelebration("sender-swoon")}
+                        >
+                          Boy Swoon Fall
+                        </button>
+                      </div>
+                    </div>
+
+                    {previewMotion && (
+                      <TransferLottieBanner
+                        motion={previewMotion}
+                        speedBps={previewMotion === "sending" ? 84_500_000 : 78_200_000}
+                        fileName={
+                          previewMotion === "sending"
+                            ? "Project_Folder.zip (Preview)"
+                            : "Movie_4K.mp4 (Preview)"
+                        }
+                      />
+                    )}
                   </div>
                 ) : (
                   <div className="sb-receive-panel">
@@ -1340,6 +1433,18 @@ export function SwiftBeamApp() {
                   </div>
                 )}
 
+                {activeTransferItem && (
+                  <TransferLottieBanner
+                    motion={
+                      activeTransferItem.direction === "outgoing"
+                        ? "sending"
+                        : "receiving"
+                    }
+                    speedBps={activeTransferItem.speedBps}
+                    fileName={activeTransferItem.name}
+                  />
+                )}
+
                 <TransferList
                   items={transfers}
                   isPaused={isPaused}
@@ -1708,6 +1813,12 @@ export function SwiftBeamApp() {
           </button>
         </form>
       </dialog>
+
+      {/* Transfer Complete Character Celebration Overlay (Flying Kiss / Top-to-Bottom Swoon Fall) */}
+      <TransferCelebrationOverlay
+        celebration={celebration}
+        onClose={() => setCelebration(null)}
+      />
 
       {/* Accessible Toast Region */}
       <div
