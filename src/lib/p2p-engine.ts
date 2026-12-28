@@ -24,12 +24,13 @@ import type {
   TransferItemState,
 } from "./types";
 
-const PARALLEL_CHANNELS = 4;
+const PARALLEL_CHANNELS = 2;
 const HEADER_BYTES = 16;
-const DEFAULT_CHUNK_SIZE = 64 * 1024; // 64 KB safe baseline
-const MAX_CHUNK_SIZE = 192 * 1024; // 192 KB max when negotiated
-const BUFFER_LOW_THRESHOLD = 512 * 1024; // 512 KB
-const BUFFER_HIGH_WATER = 3 * 1024 * 1024; // 3 MB per channel (12 MB total pipeline)
+const DEFAULT_CHUNK_SIZE = 32 * 1024; // 32 KB conservative fallback
+const MAX_CHUNK_SIZE = 60 * 1024; // 60 KB + 16B header < 64 KB universal RFC 8831 safe limit
+const BUFFER_LOW_THRESHOLD = 128 * 1024; // 128 KB
+const BUFFER_HIGH_WATER = 512 * 1024; // 512 KB per channel
+const GLOBAL_BUFFER_HIGH_WATER = 1024 * 1024; // 1 MB total across channels (safe on mobile + Safari)
 const POLL_INTERVAL_MS = 350;
 const ROOM_TTL_MS = 300_000; // 5 minutes
 
@@ -118,6 +119,8 @@ export class SwiftBeamEngine {
 
   // Common WebRTC state
   private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private wakeLockSentinel: { release?: () => Promise<void> } | null = null;
   private iceFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingLocalIce: SerializedIceCandidate[] = [];
   private seenRemoteIce = 0;
@@ -130,6 +133,10 @@ export class SwiftBeamEngine {
   private transfers = new Map<number, TransferItemState>();
   private receivedStorage = new Map<number, ReceivedFileStorage>();
   private incomingTrackers = new Map<number, IncomingFileTracker>();
+  private incomingTrackerPromises = new Map<
+    number,
+    Promise<IncomingFileTracker | null>
+  >();
   private outgoingQueue: OutgoingQueueEntry[] = [];
   private cancelledFileIds = new Set<number>();
   private isSendingLoopActive = false;
@@ -263,7 +270,7 @@ export class SwiftBeamEngine {
   public async startHostSession(
     device: PeerDeviceInfo,
     options: { autoAccept: boolean }
-  ): Promise<void> {
+  ): Promise<boolean> {
     this.resetInternal(false);
     this.role = "host";
     this.hostDeviceInfo = device;
@@ -273,8 +280,7 @@ export class SwiftBeamEngine {
     await this.ensureInfraLoaded();
 
     if (this.transport === "serverless-wss") {
-      await this.startHostServerlessWss();
-      return;
+      return this.startHostServerlessWss();
     }
 
     try {
@@ -305,15 +311,17 @@ export class SwiftBeamEngine {
       });
       this.callbacks.onPhaseChange("waiting_for_peer");
       this.startSignalingPoll();
+      return true;
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Failed to start session";
       this.callbacks.onPhaseChange("error", msg);
       this.callbacks.onError(msg);
+      return false;
     }
   }
 
-  private async startHostServerlessWss(): Promise<void> {
+  private async startHostServerlessWss(): Promise<boolean> {
     try {
       const code = generateClientRoomCode();
       const clientId = generateClientPeerId("h");
@@ -351,6 +359,7 @@ export class SwiftBeamEngine {
         storageMode: "serverless-wss",
       });
       this.callbacks.onPhaseChange("waiting_for_peer");
+      return true;
     } catch (err) {
       const msg =
         err instanceof Error
@@ -358,6 +367,7 @@ export class SwiftBeamEngine {
           : "Failed to open encrypted signaling channel";
       this.callbacks.onPhaseChange("error", msg);
       this.callbacks.onError(msg);
+      return false;
     }
   }
 
@@ -784,7 +794,7 @@ export class SwiftBeamEngine {
       if (this.disposed) return;
       const state = pc.connectionState;
       if (state === "connected") {
-        this.handleConnected();
+        this.checkAllChannelsReady();
       } else if (state === "failed" || state === "closed") {
         if (this.peerConnectedOnce) {
           this.callbacks.onPhaseChange("disconnected", "Peer disconnected");
@@ -845,6 +855,9 @@ export class SwiftBeamEngine {
     ch.onopen = () => {
       this.checkAllChannelsReady();
     };
+    ch.onerror = () => {
+      // Handled gracefully by remaining open lanes or connectionState monitor
+    };
     ch.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
         this.handleBinaryFrame(event.data);
@@ -882,11 +895,48 @@ export class SwiftBeamEngine {
     this.cleanupSignalingRoom();
     this.callbacks.onPhaseChange("connected");
     this.startStatsMonitor();
+    this.startHeartbeat();
 
     // Flush any files already queued before peer connected
     if (this.outgoingQueue.length > 0 && !this.isSendingLoopActive) {
       void this.processOutgoingQueue();
     }
+  }
+
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = setInterval(() => {
+      if (this.disposed) return;
+      if (this.controlChannel?.readyState === "open") {
+        try {
+          this.sendControl({ type: "ping", t: Date.now() });
+        } catch {
+          // Ignore
+        }
+      }
+    }, 5000);
+  }
+
+  private async acquireWakeLock(): Promise<void> {
+    if (this.wakeLockSentinel) return;
+    try {
+      const nav = navigator as Navigator & {
+        wakeLock?: {
+          request: (type: "screen") => Promise<{ release: () => Promise<void> }>;
+        };
+      };
+      if (nav.wakeLock?.request) {
+        this.wakeLockSentinel = await nav.wakeLock.request("screen");
+      }
+    } catch {
+      // Wake Lock unsupported or denied
+    }
+  }
+
+  private releaseWakeLock(): void {
+    const s = this.wakeLockSentinel;
+    this.wakeLockSentinel = null;
+    void s?.release?.().catch(() => {});
   }
 
   private updateNegotiatedChunkSize(): void {
@@ -898,6 +948,7 @@ export class SwiftBeamEngine {
       );
       this.negotiatedChunkSize = Math.max(16 * 1024, safe);
     } else {
+      // Conservative 32 KB if browser doesn't report maxMessageSize
       this.negotiatedChunkSize = DEFAULT_CHUNK_SIZE;
     }
   }
@@ -1336,6 +1387,16 @@ export class SwiftBeamEngine {
     });
   }
 
+  private getTotalBufferedAmount(): number {
+    let total = 0;
+    for (const ch of this.dataChannels) {
+      if (ch && ch.readyState === "open") {
+        total += ch.bufferedAmount;
+      }
+    }
+    return total;
+  }
+
   private pickBestDataChannel(): RTCDataChannel | null {
     const open = this.dataChannels.filter((c) => c && c.readyState === "open");
     if (open.length === 0) return null;
@@ -1348,35 +1409,122 @@ export class SwiftBeamEngine {
     return best;
   }
 
+  private async waitForOpenDataChannel(
+    timeoutMs = 3000
+  ): Promise<RTCDataChannel | null> {
+    const existing = this.pickBestDataChannel();
+    if (existing) return existing;
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !this.disposed) {
+      if (
+        this.pc &&
+        (this.pc.connectionState === "failed" ||
+          this.pc.connectionState === "closed")
+      ) {
+        return null;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      const ch = this.pickBestDataChannel();
+      if (ch) return ch;
+    }
+    return null;
+  }
+
   private async waitForChannelBuffer(ch: RTCDataChannel): Promise<void> {
-    if (ch.bufferedAmount < BUFFER_HIGH_WATER) return;
+    if (
+      ch.bufferedAmount < BUFFER_HIGH_WATER &&
+      this.getTotalBufferedAmount() < GLOBAL_BUFFER_HIGH_WATER
+    ) {
+      return;
+    }
     await new Promise<void>((resolve) => {
       let settled = false;
       const done = () => {
         if (settled) return;
         settled = true;
+        clearTimeout(safetyTimer);
         ch.removeEventListener("bufferedamountlow", done);
         ch.removeEventListener("close", done);
         resolve();
       };
+      // Safety wake-up in case bufferedamountlow does not fire on some mobile browsers
+      const safetyTimer = setTimeout(done, 120);
       ch.addEventListener("bufferedamountlow", done, { once: true });
       ch.addEventListener("close", done, { once: true });
-      if (ch.bufferedAmount < BUFFER_LOW_THRESHOLD) {
+      if (ch.bufferedAmount <= BUFFER_LOW_THRESHOLD) {
         done();
       }
     });
   }
 
+  private async sendFrameSafely(frame: ArrayBuffer): Promise<void> {
+    for (let attempt = 0; attempt < 25; attempt++) {
+      if (this.disposed) throw new Error("Transfer aborted");
+      const ch = await this.waitForOpenDataChannel(attempt === 0 ? 2500 : 1000);
+      if (!ch) {
+        throw new Error(
+          "Peer connection dropped during transfer. Keep both tabs awake and on stable internet."
+        );
+      }
+
+      while (
+        ch.readyState === "open" &&
+        (ch.bufferedAmount >= BUFFER_HIGH_WATER ||
+          this.getTotalBufferedAmount() >= GLOBAL_BUFFER_HIGH_WATER)
+      ) {
+        await this.waitForChannelBuffer(ch);
+      }
+
+      if (ch.readyState !== "open") {
+        continue;
+      }
+
+      try {
+        ch.send(frame);
+        return;
+      } catch (err) {
+        // Transient SCTP send queue full (OperationError) — yield & retry
+        const name = err instanceof DOMException ? err.name : "";
+        if (name === "OperationError" || name === "InvalidStateError") {
+          await new Promise((r) => setTimeout(r, 40));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(
+      "Peer data channel stalled during transfer. Please reconnect and retry."
+    );
+  }
+
+  private isControlChannelOpen(): boolean {
+    return this.controlChannel?.readyState === "open";
+  }
+
+  private async waitForControlChannel(timeoutMs = 5000): Promise<boolean> {
+    if (this.isControlChannelOpen()) return true;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !this.disposed) {
+      if (this.isControlChannelOpen()) return true;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    return this.isControlChannelOpen();
+  }
+
   private async processOutgoingQueue(): Promise<void> {
     if (this.isSendingLoopActive) return;
     this.isSendingLoopActive = true;
+    void this.acquireWakeLock();
 
     try {
+      const ctrlReady = await this.waitForControlChannel(5000);
+      if (!ctrlReady) {
+        return;
+      }
+
       const unsentEntries = this.outgoingQueue.filter((e) => !e.manifestSent);
-      if (
-        unsentEntries.length > 0 &&
-        this.controlChannel?.readyState === "open"
-      ) {
+      if (unsentEntries.length > 0) {
         const byBatch = new Map<string, FileManifestItem[]>();
         for (const e of unsentEntries) {
           e.manifestSent = true;
@@ -1396,6 +1544,7 @@ export class SwiftBeamEngine {
       }
     } finally {
       this.isSendingLoopActive = false;
+      this.releaseWakeLock();
     }
   }
 
@@ -1404,11 +1553,23 @@ export class SwiftBeamEngine {
     const state = this.transfers.get(manifest.id);
     if (!state) return;
 
+    await this.waitForControlChannel(4000);
+    if (!entry.manifestSent) {
+      entry.manifestSent = true;
+      this.sendControl({
+        type: "manifest",
+        batchId: manifest.batchId,
+        files: [manifest],
+      });
+    }
+
     state.status = this.isPaused ? "paused" : "transferring";
     state.startedAt = Date.now();
     this.emitTransfers();
 
     this.sendControl({ type: "file-start", fileId: manifest.id });
+    // Brief yield so controlChannel delivers manifest + file-start ahead of first binary frame
+    await new Promise((r) => setTimeout(r, 20));
 
     const crc = new StreamingCRC32();
     const chunkSize = this.negotiatedChunkSize;
@@ -1431,7 +1592,7 @@ export class SwiftBeamEngine {
         return;
       }
 
-      const SLAB_SIZE = Math.max(chunkSize * 16, 2 * 1024 * 1024);
+      const SLAB_SIZE = Math.max(chunkSize * 16, 1024 * 1024);
 
       while (offset < file.size && !this.disposed) {
         if (this.cancelledFileIds.has(manifest.id)) {
@@ -1454,17 +1615,6 @@ export class SwiftBeamEngine {
           const payload = slabBytes.subarray(slabPos, slabPos + len);
           crc.update(payload);
 
-          const ch = this.pickBestDataChannel();
-          if (!ch) {
-            throw new Error("Data channel closed during transfer");
-          }
-          if (ch.bufferedAmount >= BUFFER_HIGH_WATER) {
-            await this.waitForChannelBuffer(ch);
-          }
-          if (ch.readyState !== "open") {
-            throw new Error("Connection closed during transfer");
-          }
-
           const frame = new ArrayBuffer(HEADER_BYTES + len);
           const header = new DataView(frame);
           header.setUint32(0, manifest.id, false);
@@ -1472,7 +1622,7 @@ export class SwiftBeamEngine {
           header.setBigUint64(8, BigInt(offset), false);
           new Uint8Array(frame, HEADER_BYTES).set(payload);
 
-          ch.send(frame);
+          await this.sendFrameSafely(frame);
 
           offset += len;
           slabPos += len;
@@ -1631,52 +1781,61 @@ export class SwiftBeamEngine {
     }
   }
 
-  private async ensureIncomingTracker(
+  private ensureIncomingTracker(
     fileId: number
   ): Promise<IncomingFileTracker | null> {
     const existing = this.incomingTrackers.get(fileId);
-    if (existing) return existing;
+    if (existing) return Promise.resolve(existing);
+
+    const inflight = this.incomingTrackerPromises.get(fileId);
+    if (inflight) return inflight;
 
     const state = this.transfers.get(fileId);
-    if (!state) return null;
+    if (!state) return Promise.resolve(null);
 
-    const manifest: FileManifestItem = {
-      id: state.id,
-      name: state.name,
-      relativePath: state.relativePath,
-      size: state.size,
-      type: state.type,
-      lastModified: Date.now(),
-      batchId: state.batchId,
-    };
+    const promise = (async () => {
+      const manifest: FileManifestItem = {
+        id: state.id,
+        name: state.name,
+        relativePath: state.relativePath,
+        size: state.size,
+        type: state.type,
+        lastModified: Date.now(),
+        batchId: state.batchId,
+      };
 
-    const sink = await createFileSink({
-      fileId: manifest.id,
-      name: manifest.name,
-      relativePath: manifest.relativePath,
-      type: manifest.type,
-      size: manifest.size,
-      directDirHandle: this.directDirHandle,
-    });
+      const sink = await createFileSink({
+        fileId: manifest.id,
+        name: manifest.name,
+        relativePath: manifest.relativePath,
+        type: manifest.type,
+        size: manifest.size,
+        directDirHandle: this.directDirHandle,
+      });
 
-    const tracker: IncomingFileTracker = {
-      manifest,
-      sink,
-      crc: new StreamingCRC32(),
-      nextChunkIndex: 0,
-      reorderBuffer: new Map(),
-      bytesReceived: 0,
-      writeChain: Promise.resolve(),
-      expectedCrc: null,
-      ended: false,
-      cancelled: false,
-      lastTickTime: performance.now(),
-      lastTickBytes: 0,
-      ewmaSpeed: 0,
-    };
+      const tracker: IncomingFileTracker = {
+        manifest,
+        sink,
+        crc: new StreamingCRC32(),
+        nextChunkIndex: 0,
+        reorderBuffer: new Map(),
+        bytesReceived: 0,
+        writeChain: Promise.resolve(),
+        expectedCrc: null,
+        ended: false,
+        cancelled: false,
+        lastTickTime: performance.now(),
+        lastTickBytes: 0,
+        ewmaSpeed: 0,
+      };
 
-    this.incomingTrackers.set(fileId, tracker);
-    return tracker;
+      this.incomingTrackers.set(fileId, tracker);
+      this.incomingTrackerPromises.delete(fileId);
+      return tracker;
+    })();
+
+    this.incomingTrackerPromises.set(fileId, promise);
+    return promise;
   }
 
   private handleBinaryFrame(buffer: ArrayBuffer): void {
@@ -1696,11 +1855,20 @@ export class SwiftBeamEngine {
     chunkIndex: number,
     payload: Uint8Array
   ): Promise<void> {
-    const tracker = await this.ensureIncomingTracker(fileId);
-    if (!tracker || tracker.cancelled) return;
-
+    // Copy immediately before any await so the ArrayBuffer view stays safe
     const copy = new Uint8Array(payload.byteLength);
     copy.set(payload);
+
+    let tracker = await this.ensureIncomingTracker(fileId);
+    // If binary lane beat the control manifest by a few ms, retry briefly
+    if (!tracker) {
+      for (let i = 0; i < 10 && !tracker && !this.disposed; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+        tracker = await this.ensureIncomingTracker(fileId);
+      }
+    }
+    if (!tracker || tracker.cancelled) return;
+
     tracker.reorderBuffer.set(chunkIndex, copy);
 
     tracker.writeChain = tracker.writeChain.then(async () => {
@@ -1780,6 +1948,7 @@ export class SwiftBeamEngine {
   ): Promise<void> {
     if (!this.incomingTrackers.has(fileId)) return;
     this.incomingTrackers.delete(fileId);
+    this.incomingTrackerPromises.delete(fileId);
 
     const actualCrc = tracker.crc.digestHex();
     const verified = !tracker.expectedCrc || actualCrc === tracker.expectedCrc;
@@ -1851,9 +2020,14 @@ export class SwiftBeamEngine {
   private resetInternal(clearTransfers: boolean): void {
     this.stopSignalingPoll();
     this.clearPeerJoinTimers();
+    this.releaseWakeLock();
     if (this.hostExpiryTimer) {
       clearTimeout(this.hostExpiryTimer);
       this.hostExpiryTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
     }
     if (this.serverlessChannel) {
       this.serverlessChannel.close();
@@ -1879,6 +2053,7 @@ export class SwiftBeamEngine {
       this.pc.close();
       this.pc = null;
     }
+    this.incomingTrackerPromises.clear();
     this.role = null;
     this.code = null;
     this.token = null;
@@ -1889,6 +2064,7 @@ export class SwiftBeamEngine {
     this.pendingLocalIce = [];
     this.seenRemoteIce = 0;
     this.remoteDescSet = false;
+    this.initialSdpSent = false;
     this.queuedRemoteIce = [];
     this.answerPosted = false;
     this.answerApplied = false;

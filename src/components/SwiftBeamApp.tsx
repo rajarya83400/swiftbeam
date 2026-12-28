@@ -331,10 +331,10 @@ export function SwiftBeamApp() {
     setErrorMsg("");
     const engine = engineRef.current;
     if (!engine) return;
-    await engine.startHostSession(effectiveDevice, {
+    const ok = await engine.startHostSession(effectiveDevice, {
       autoAccept: !requireApproval,
     });
-    if (stagedFiles.length > 0) {
+    if (ok && stagedFiles.length > 0) {
       engine.queueFilesToSend(stagedFiles);
       setStagedFiles([]);
     }
@@ -996,7 +996,7 @@ export function SwiftBeamApp() {
                       </span>
 
                       <span className="sb-badge sb-badge-neutral mono">
-                        {stats.activeChannels || 4}× Lanes •{" "}
+                        {stats.activeChannels || 2}× Lanes •{" "}
                         {Math.round(stats.negotiatedChunkSize / 1024)} KB chunks
                       </span>
 
