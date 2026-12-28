@@ -4,8 +4,8 @@ import type {
   SerializedSessionDescription,
 } from "./types";
 
-const NTFY_BASE = "https://ntfy.sh";
 const NTFY_WS_BASE = "wss://ntfy.sh";
+const MAX_MESSAGE_AGE_SECONDS = 180; // Ignore any cached message older than 3 minutes
 
 const WEAK_CODES = new Set([
   "0000",
@@ -27,33 +27,37 @@ const WEAK_CODES = new Set([
 ]);
 
 export type ServerlessSignalPayload =
-  | { kind: "join"; from: string; device: PeerDeviceInfo }
+  | { kind: "join"; from: string; device: PeerDeviceInfo; ts?: number }
   | {
       kind: "host-ack";
       from: string;
       to: string;
       hostDevice: PeerDeviceInfo;
       autoAccept: boolean;
+      ts?: number;
     }
-  | { kind: "busy"; from: string; to: string }
-  | { kind: "reject"; from: string; to: string }
+  | { kind: "busy"; from: string; to: string; ts?: number }
+  | { kind: "reject"; from: string; to: string; ts?: number }
   | {
       kind: "offer";
       from: string;
       to: string;
       offer: SerializedSessionDescription;
+      ts?: number;
     }
   | {
       kind: "answer";
       from: string;
       to: string;
       answer: SerializedSessionDescription;
+      ts?: number;
     }
   | {
       kind: "ice";
       from: string;
       to: string;
       candidates: SerializedIceCandidate[];
+      ts?: number;
     };
 
 export function generateClientRoomCode(): string {
@@ -106,7 +110,7 @@ function base64ToBytes(b64: string): Uint8Array {
 
 function getOriginSalt(): string {
   if (typeof window !== "undefined" && window.location?.host) {
-    return window.location.host.toLowerCase();
+    return window.location.host.toLowerCase().replace(/^www\./, "");
   }
   return "swiftbeam.app";
 }
@@ -119,10 +123,16 @@ export class ServerlessSignalChannel {
   private ws: WebSocket | null = null;
   private closed = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private fallbackPollTimer: ReturnType<typeof setInterval> | null = null;
+  private visibilityHandler: (() => void) | null = null;
   private onMessage: (msg: ServerlessSignalPayload) => void;
   private onOpenCallback?: () => void;
   private onErrorCallback?: (err: string) => void;
   private openedOnce = false;
+  private wsHealthy = false;
+  private createdAtSec = Math.floor(Date.now() / 1000);
+  private lastSeenSec = Math.floor(Date.now() / 1000) - 5;
+  private seenIds = new Set<string>();
 
   constructor(options: {
     code: string;
@@ -156,7 +166,36 @@ export class ServerlessSignalChannel {
       ["encrypt", "decrypt"]
     );
 
-    await this.openSocket();
+    this.createdAtSec = Math.floor(Date.now() / 1000);
+    this.lastSeenSec = this.createdAtSec - 5;
+
+    // Wake-up catch-up for mobile tabs returning from WhatsApp/other apps
+    if (typeof document !== "undefined") {
+      this.visibilityHandler = () => {
+        if (document.visibilityState === "visible" && !this.closed) {
+          void this.pollRelayOnce();
+        }
+      };
+      document.addEventListener("visibilitychange", this.visibilityHandler);
+    }
+
+    // Try real-time WebSocket first; gracefully fall back to /api/relay polling if blocked
+    try {
+      await this.openSocket();
+    } catch {
+      if (!this.closed) {
+        this.startFallbackPolling();
+      }
+    }
+
+    // Lightweight periodic safety catch-up in case a mobile OS pauses WS briefly
+    if (!this.closed && !this.fallbackPollTimer) {
+      this.fallbackPollTimer = setInterval(() => {
+        if (!this.closed && !this.wsHealthy) {
+          void this.pollRelayOnce();
+        }
+      }, 1500);
+    }
   }
 
   private openSocket(): Promise<void> {
@@ -167,27 +206,34 @@ export class ServerlessSignalChannel {
       }
 
       let settled = false;
-      const ws = new WebSocket(`${NTFY_WS_BASE}/${this.topic}/ws`);
+      const ws = new WebSocket(`${NTFY_WS_BASE}/${this.topic}/ws?since=all`);
       this.ws = ws;
 
       const connectTimeout = setTimeout(() => {
         if (!settled) {
           settled = true;
-          ws.close();
-          reject(new Error("Signaling relay connection timed out."));
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+          reject(new Error("WebSocket relay timed out."));
         }
-      }, 9000);
+      }, 6000);
 
       ws.onmessage = (event) => {
         if (this.closed || typeof event.data !== "string") return;
         try {
           const envelope = JSON.parse(event.data) as {
             event?: string;
+            id?: string;
+            time?: number;
             message?: string;
           };
 
           if (envelope.event === "open") {
             clearTimeout(connectTimeout);
+            this.wsHealthy = true;
             if (!settled) {
               settled = true;
               resolve();
@@ -199,39 +245,99 @@ export class ServerlessSignalChannel {
             return;
           }
 
-          if (envelope.event === "message" && typeof envelope.message === "string") {
-            void this.decryptAndDispatch(envelope.message);
+          if (
+            envelope.event === "message" &&
+            typeof envelope.message === "string"
+          ) {
+            void this.processEnvelope(
+              envelope.id || "",
+              envelope.time || Math.floor(Date.now() / 1000),
+              envelope.message
+            );
           }
         } catch {
-          // Ignore keepalive or malformed frames
+          // Ignore keepalive frames
         }
       };
 
       ws.onerror = () => {
         clearTimeout(connectTimeout);
+        this.wsHealthy = false;
         if (!settled) {
           settled = true;
-          reject(new Error("Could not connect to encrypted signaling relay."));
+          reject(new Error("WebSocket relay connection failed."));
         }
       };
 
       ws.onclose = () => {
         clearTimeout(connectTimeout);
+        this.wsHealthy = false;
         if (!this.closed && this.openedOnce) {
           this.reconnectTimer = setTimeout(() => {
             if (!this.closed) {
               this.openSocket().catch(() => {
-                this.onErrorCallback?.("Signaling relay disconnected.");
+                this.startFallbackPolling();
               });
             }
-          }, 1200);
+          }, 1500);
         }
       };
     });
   }
 
-  private async decryptAndDispatch(wireText: string): Promise<void> {
+  private startFallbackPolling(): void {
+    if (this.closed) return;
+    if (this.fallbackPollTimer) {
+      clearInterval(this.fallbackPollTimer);
+    }
+    void this.pollRelayOnce();
+    this.fallbackPollTimer = setInterval(() => {
+      if (!this.closed) {
+        void this.pollRelayOnce();
+      }
+    }, 900);
+  }
+
+  private async pollRelayOnce(): Promise<void> {
+    if (!this.topic || this.closed) return;
+    try {
+      const res = await fetch(
+        `/api/relay?topic=${encodeURIComponent(this.topic)}`,
+        { cache: "no-store" }
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        messages?: Array<{ id: string; time: number; message: string }>;
+      };
+      if (!Array.isArray(data.messages)) return;
+      for (const m of data.messages) {
+        await this.processEnvelope(m.id, m.time, m.message);
+      }
+    } catch {
+      // Retry on next poll tick
+    }
+  }
+
+  private async processEnvelope(
+    id: string,
+    timeSec: number,
+    wireText: string
+  ): Promise<void> {
     if (!this.aesKey || this.closed) return;
+
+    if (id) {
+      if (this.seenIds.has(id)) return;
+      this.seenIds.add(id);
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (timeSec > 0 && nowSec - timeSec > MAX_MESSAGE_AGE_SECONDS) {
+      return;
+    }
+    if (timeSec > this.lastSeenSec) {
+      this.lastSeenSec = timeSec;
+    }
+
     try {
       const parsed = JSON.parse(wireText) as { iv?: string; d?: string };
       if (!parsed.iv || !parsed.d) return;
@@ -252,22 +358,35 @@ export class ServerlessSignalChannel {
         new TextDecoder().decode(plainBuf)
       ) as ServerlessSignalPayload;
 
+      // Drop stale messages from a previous session that reused the same 4-digit code
+      if (
+        typeof msg.ts === "number" &&
+        Date.now() - msg.ts > MAX_MESSAGE_AGE_SECONDS * 1000
+      ) {
+        return;
+      }
+
       // Ignore our own broadcasts
       if (msg.from === this.clientId) return;
       if ("to" in msg && msg.to && msg.to !== this.clientId) return;
 
       this.onMessage(msg);
     } catch {
-      // Ignore undecryptable or foreign messages
+      // Ignore undecryptable messages
     }
   }
 
   public async send(payload: ServerlessSignalPayload): Promise<void> {
     if (!this.aesKey || !this.topic || this.closed) return;
 
+    const stampedPayload: ServerlessSignalPayload = {
+      ...payload,
+      ts: Date.now(),
+    };
+
     const iv = new Uint8Array(12);
     crypto.getRandomValues(iv);
-    const encoded = new TextEncoder().encode(JSON.stringify(payload));
+    const encoded = new TextEncoder().encode(JSON.stringify(stampedPayload));
     const cipherBuf = await crypto.subtle.encrypt(
       { name: "AES-GCM", iv },
       this.aesKey,
@@ -279,22 +398,36 @@ export class ServerlessSignalChannel {
       d: bytesToBase64(new Uint8Array(cipherBuf)),
     });
 
-    const res = await fetch(`${NTFY_BASE}/${this.topic}`, {
+    // Publish via same-origin Vercel /api/relay route (avoids browser Origin 403)
+    const res = await fetch("/api/relay", {
       method: "POST",
-      body,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic: this.topic, body }),
       cache: "no-store",
     });
 
     if (!res.ok) {
-      throw new Error(`Signaling relay returned HTTP ${res.status}`);
+      const errData = (await res.json().catch(() => ({}))) as {
+        error?: string;
+      };
+      throw new Error(errData.error || `Signaling relay error (HTTP ${res.status})`);
     }
   }
 
   public close(): void {
     this.closed = true;
+    this.wsHealthy = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.fallbackPollTimer) {
+      clearInterval(this.fallbackPollTimer);
+      this.fallbackPollTimer = null;
+    }
+    if (this.visibilityHandler && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.visibilityHandler);
+      this.visibilityHandler = null;
     }
     if (this.ws) {
       try {

@@ -432,27 +432,44 @@ export class SwiftBeamEngine {
       this.serverlessChannel = channel;
       await channel.connect();
 
-      const sendJoin = () => {
+      const sendJoin = async (isFirstAttempt: boolean) => {
         if (this.peerAckedByHost || this.disposed) return;
-        channel
-          .send({
+        try {
+          await channel.send({
             kind: "join",
             from: clientId,
             device,
-          })
-          .catch(() => {});
+          });
+        } catch (sendErr) {
+          if (isFirstAttempt && !this.disposed) {
+            this.clearPeerJoinTimers();
+            channel.close();
+            const errMsg =
+              sendErr instanceof Error
+                ? sendErr.message
+                : "Could not reach signaling relay";
+            this.callbacks.onPhaseChange("error", errMsg);
+            this.callbacks.onError(errMsg);
+          }
+        }
       };
 
-      sendJoin();
-      this.peerJoinRetryTimer = setTimeout(sendJoin, 2200);
+      await sendJoin(true);
+      if (this.disposed || this.peerAckedByHost) return;
+
+      this.peerJoinRetryTimer = setTimeout(() => void sendJoin(false), 3000);
       this.peerJoinTimeoutTimer = setTimeout(() => {
-        if (!this.peerAckedByHost && !this.peerConnectedOnce && !this.disposed) {
+        if (
+          !this.peerAckedByHost &&
+          !this.peerConnectedOnce &&
+          !this.disposed
+        ) {
           this.serverlessChannel?.close();
           const msg = `No active sender found for key ${code}. Make sure the sender's tab is open or ask for a fresh 4-digit key.`;
           this.callbacks.onPhaseChange("error", msg);
           this.callbacks.onError(msg);
         }
-      }, 9000);
+      }, 12_000);
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Failed to join with security key";
