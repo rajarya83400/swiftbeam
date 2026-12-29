@@ -6,10 +6,12 @@ SwiftBeam lets any two devices anywhere in the world transfer **any file type, f
 
 - **Direct WebRTC Peer-to-Peer (Zero Server Upload Wait):** Transfer begins the instant both devices pair. Same Wi-Fi transfers automatically route over **Direct LAN** (50–100+ MB/s); cross-network transfers connect over **Direct WAN P2P**.
 - **4-Lane Parallel DataChannel Striping:** Zero-copy 16-byte binary frames (`[fileId][chunkIndex][byteOffset][payload]`) are striped across 4 parallel `RTCDataChannel`s with dynamic SCTP `maxMessageSize` tuning and `bufferedAmountLowThreshold` backpressure.
-- **Full Nested Folder Support & Multi-GB Streaming:**
-  - Drag & drop entire folders (recursive directory traversal preserves relative paths).
+- **Full Nested Folder Support, Paste-to-Send & Multi-GB Streaming:**
+  - Drag & drop entire folders (recursive directory traversal preserves relative paths) or press **`Ctrl+V` / `Cmd+V`** to paste screenshots and files straight into the transfer queue.
   - Desktop Chrome/Edge supports **Direct-to-Disk Folder Streaming** (`showDirectoryPicker`) so 10 GB+ transfers use flat RAM.
   - Mobile/Safari/Firefox automatically use **OPFS (Origin Private File System)** for large files and 1-click **ZIP bundle export** via `fflate`.
+- **Interactive Motion & Vintage Switchboard UI:**
+  - Custom `lottie-react` transfer animations (pushing sender, pulling receiver, flying kiss & top-to-bottom boy swoon celebrations) plus an old-school wired bulb theme switch with realistic power-flicker transition.
 - **Zero-Trust 4-Digit Security:**
   - Cryptographically random 4-digit keys with weak-code filtering, 5-minute TTL, and per-IP brute-force rate limiting.
   - Sender **Approval Gate** modal before any WebRTC handshake completes.

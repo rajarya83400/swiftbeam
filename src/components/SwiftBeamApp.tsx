@@ -475,6 +475,49 @@ export function SwiftBeamApp() {
     [phase, pushToast]
   );
 
+  // Global Ctrl+V / Cmd+V Paste-to-Send for copied screenshots & files
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const files = Array.from(e.clipboardData?.files || []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      const staged: StagedFile[] = files.map((file, idx) => {
+        const ext = file.type.split("/")[1] || "bin";
+        const name =
+          file.name && file.name !== "image.png"
+            ? file.name
+            : `pasted-${Date.now()}-${idx + 1}.${ext}`;
+        const namedFile =
+          name === file.name
+            ? file
+            : new File([file], name, {
+                type: file.type,
+                lastModified: Date.now(),
+              });
+        return { file: namedFile, relativePath: namedFile.name };
+      });
+      if (phase === "idle" || phase === "error") {
+        setMode("send");
+      }
+      addFilesToQueueOrStage(staged);
+      pushToast(
+        `Pasted ${staged.length} ${staged.length === 1 ? "item" : "items"} from clipboard`,
+        "success"
+      );
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [addFilesToQueueOrStage, phase, pushToast]);
+
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);

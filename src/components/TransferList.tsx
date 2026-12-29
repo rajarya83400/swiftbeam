@@ -124,7 +124,7 @@ export function TransferList({
                   {item.direction === "outgoing" ? (
                     <ArrowUpRight size={17} style={{ color: "var(--accent)", flexShrink: 0 }} />
                   ) : (
-                    <ArrowDownLeft size={17} style={{ color: "var(--success)", flexShrink: 0 }} />
+                    <ArrowDownLeft size={17} style={{ color: "var(--amber)", flexShrink: 0 }} />
                   )}
                   <div style={{ minWidth: 0 }}>
                     <div className="sb-file-name" title={item.relativePath}>
@@ -142,6 +142,18 @@ export function TransferList({
                           <span>ETA {formatEta(item.etaSeconds)}</span>
                         </>
                       )}
+                      {item.status === "completed" &&
+                        item.startedAt &&
+                        item.completedAt && (
+                          <span>
+                            • Done in{" "}
+                            {Math.max(
+                              0.1,
+                              (item.completedAt - item.startedAt) / 1000
+                            ).toFixed(1)}
+                            s
+                          </span>
+                        )}
                       {item.status === "queued" && <span>• Queued</span>}
                       {item.status === "paused" && <span>• Paused</span>}
                       {item.status === "verifying" && <span>• Verifying CRC-32...</span>}
